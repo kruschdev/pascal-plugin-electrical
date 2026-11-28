@@ -20,7 +20,7 @@ Watch the full two-story Aymeric House finished-to-cutaway walkthrough (Structur
 
 ## Walkthrough Video (Recorded Live in Pascal Editor)
 
-![Live Pascal Editor Walkthrough: One-Click NEC Minimum Auto-Populate on Pascal's Built-In Two-Bedroom House, 3D Trade-Priority Routing Around Plumbing & HVAC, Cover-Off 3D Panel Interior Wiring View, Live Panelboard Schedule, NEC 220 Load Calc, and Live Priced BOM Calculator](https://github.com/kruschdev/pascal-plugin-electrical/releases/download/v0.2.7/demo-walkthrough.gif)
+![Live Pascal Editor Walkthrough: One-Click NEC Minimum Auto-Populate on the Desert Courtyard Modern Community Home (2,480 sq ft), 3D Trade-Priority Routing, Cover-Off 3D Panel Interior Wiring View, Live Panelboard Schedule, NEC 220 Load Calc, and Live Priced BOM Calculator](https://github.com/kruschdev/pascal-plugin-electrical/releases/download/v0.2.7/demo-walkthrough.gif)
 
 **[Watch Full 720p HD Walkthrough Video Recorded in Pascal Editor (`v0.2.7` Release Asset)](https://github.com/kruschdev/pascal-plugin-electrical/releases/download/v0.2.7/demo-walkthrough.mp4)**
 

@@ -74,6 +74,8 @@ const VIEW_W = 1440
 const VIEW_H = 810
 const CAPTURE_FPS = 10
 
+const angleBackend = process.env.CHROME_ANGLE ?? 'gl-egl'
+
 const browser = await puppeteer.launch({
   executablePath: chromeBin,
   headless: 'new',
@@ -81,7 +83,7 @@ const browser = await puppeteer.launch({
     '--no-sandbox',
     '--disable-gpu-sandbox',
     '--use-gl=angle',
-    '--use-angle=swiftshader',
+    `--use-angle=${angleBackend}`,
     '--enable-webgl',
     '--ignore-gpu-blocklist',
     `--window-size=${VIEW_W},${VIEW_H}`,
