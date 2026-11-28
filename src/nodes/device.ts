@@ -143,11 +143,13 @@ export function buildElectricalDeviceGeometry(
   node: ElectricalDeviceNode,
   _ctx: GeometryContext,
 ): Group {
+  const meta = node.metadata as { fixtureStyle?: string } | undefined
   const group = buildDeviceCad({
     deviceKind: node.deviceKind,
     boxType: node.boxType as BoxType,
     occupancy: node.occupancy as OccupancyType,
     breakerAmps: node.breakerAmps,
+    fixtureStyle: typeof meta?.fixtureStyle === 'string' ? meta.fixtureStyle : undefined,
   })
   group.name = `electrical-device-${node.id}`
   return group

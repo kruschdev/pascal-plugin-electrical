@@ -648,6 +648,7 @@ export type DeviceCadOptions = {
   boxType?: BoxType
   occupancy?: OccupancyType
   breakerAmps?: number
+  fixtureStyle?: string
   mats?: CadMaterialPool
 }
 
@@ -715,8 +716,23 @@ export function buildDeviceCad(opts: DeviceCadOptions): Group {
   }
 
   if (opts.deviceKind === 'luminaire') {
+    const style = opts.fixtureStyle
     const fixture =
-      opts.occupancy === 'commercial' ? buildTroffer2x4Cad(mats) : buildFlushCeilingDrumCad(mats)
+      style === 'recessed-can'
+        ? buildRecessedCan6InCad(mats)
+        : style === 'shop-strip'
+          ? buildShopStrip4FtCad(mats)
+          : style === 'wall-pack' || style === 'exterior-sconce'
+            ? buildExteriorWallPackCad(mats)
+            : style === 'highbay-ufo'
+              ? buildHighBayUfoCad(mats)
+              : style === 'troffer-2x4'
+                ? buildTroffer2x4Cad(mats)
+                : style === 'ceiling-fan'
+                  ? buildCeilingFanLightCad(mats)
+                  : opts.occupancy === 'commercial'
+                    ? buildTroffer2x4Cad(mats)
+                    : buildFlushCeilingDrumCad(mats)
     group.add(fixture)
     return group
   }

@@ -159,6 +159,8 @@ export type PlannedDeviceSpec = {
   bonesUserMoved?: boolean
   mepSourceNodeId?: string
   mepHardwired?: boolean
+  furnishingSourceId?: string
+  fixtureStyle?: string
   panelId: string
   circuitNumber: number
   gfciProtected: boolean
@@ -1676,11 +1678,18 @@ export function planNecAutoPopulate(
       minTubDistM?: number
       avoidWindows?: boolean
       role?: 'receptacle' | 'switch'
+      avoidPosition?: Vec3
+      minDistFromAvoidM?: number
     },
   ): { position: Vec3; rotation: number } => {
     const avoidWin = opts.avoidWindows ?? opts.mountY >= 0.95
     const minTub = opts.minTubDistM ?? 0
     const spotRole: 'receptacle' | 'switch' = opts.role ?? (opts.preferNearDoor ? 'switch' : 'receptacle')
+    const tooCloseToAvoid = (x: number, zCoord: number): boolean => {
+      if (!opts.avoidPosition) return false
+      const minD = opts.minDistFromAvoidM ?? 1.5
+      return Math.hypot(x - opts.avoidPosition[0], zCoord - opts.avoidPosition[2]) < minD
+    }
 
     // Pass 1: For room entry switches, snap flush beside a door jamb opening into this room
     if (opts.preferNearDoor) {
@@ -1708,6 +1717,7 @@ export function planNecAutoPopulate(
               const czW = wall.start[1] + wall.dz * rawT
               const wx = round3(cxW + wall.nx * sign * faceOff)
               const wz = round3(czW + wall.nz * sign * faceOff)
+              if (tooCloseToAvoid(wx, wz)) continue
               const wet = checkWetFixtureCompliance(wx, opts.mountY, wz, spotRole, z.id)
               if (!wet.ok) continue
               if (minTub > 0 && wet.minTubDist < minTub) continue
@@ -1801,6 +1811,7 @@ export function planNecAutoPopulate(
 
                 const wx = round3(cxW + wall.nx * sign * faceOff)
                 const wz = round3(czW + wall.nz * sign * faceOff)
+                if (tooCloseToAvoid(wx, wz)) continue
                 const wet = opts.preferExterior
                   ? { ok: true, minTubDist: Number.POSITIVE_INFINITY, hitsTub: false, hitsSink: false, hitsStove: false }
                   : checkWetFixtureCompliance(wx, opts.mountY, wz, spotRole, z.id)
@@ -3250,6 +3261,167 @@ export function planNecAutoPopulate(
   }
   }
 
+  // 1c. Cross-Trade Furnishings, TV Plug, Workstation, Ceiling Projector & Hardwired Luminaire Coordination
+  // Automatically provisions recessed behind-TV plugs, workstation duplexes, ceiling projector outlets,
+  // and wires placed `@kruschdev/pascal-plugin-furnishings` hardwired architectural luminaires!
+  const furnishingLitZoneIds = new Set<string>()
+  if (bonesMode !== 'import-only') {
+    const wiredFurnishingIds = new Set<string>()
+    for (const existing of existingDevices) {
+      const meta = existing.metadata as { furnishingSourceId?: string } | undefined
+      if (typeof meta?.furnishingSourceId === 'string') wiredFurnishingIds.add(meta.furnishingSourceId)
+    }
+
+    type FurnishingDemand = {
+      required?: boolean
+      role?: string
+      breakerAmps?: number
+      loadVa?: number
+      recessed?: boolean
+      mountHeightM?: number
+      fixtureStyle?: string
+      label?: string
+    }
+
+    for (const fNode of Object.values(nodes)) {
+      if (fNode.visible === false) continue
+      if (wiredFurnishingIds.has(fNode.id)) continue
+      if (!belongsToLevel(nodes, fNode, levelId)) continue
+
+      const isFurnishingNode = fNode.type === 'furnishings:electronics' || fNode.type === 'furnishings:item'
+      const rawName = String(fNode.name ?? (fNode.asset as { name?: string } | undefined)?.name ?? '')
+      const isNativeTvItem =
+        (fNode.type === 'item' || fNode.type === 'procedural-item') &&
+        /\b(tv|television|oled|flat\s*screen|smart\s*tv)\b/i.test(rawName)
+      if (!isFurnishingNode && !isNativeTvItem) continue
+
+      const fPos = Array.isArray(fNode.position) && fNode.position.length >= 3 ? fNode.position : null
+      if (!fPos) continue
+      const fx = Number(fPos[0])
+      const fy = Number(fPos[1])
+      const fz = Number(fPos[2])
+      if (!Number.isFinite(fx) || !Number.isFinite(fy) || !Number.isFinite(fz)) continue
+      const fRot = typeof fNode.rotation === 'number' && Number.isFinite(fNode.rotation) ? fNode.rotation : 0
+
+      const demand = (fNode.electricalDemand as FurnishingDemand | undefined) ?? undefined
+      const itemKind = String(fNode.itemKind ?? '')
+      const role =
+        demand?.role ??
+        (itemKind === 'tv-oled-wall' || itemKind === 'tv-oled-stand' || isNativeTvItem
+          ? 'tv-media-outlet'
+          : itemKind === 'projector-ceiling'
+            ? 'ceiling-projector-outlet'
+            : itemKind.startsWith('desktop-pc-') || itemKind === 'laptop-dock-setup'
+              ? 'workstation-outlet'
+              : itemKind === 'av-receiver-rack' || itemKind === 'subwoofer-powered'
+                ? 'av-outlet'
+                : itemKind.startsWith('light-')
+                  ? 'hardwired-luminaire'
+                  : '')
+      if (!role) continue
+
+      const fZone = zoneAtPoint(zones, fx, fz)
+      const roomLabel =
+        (typeof fNode.roomName === 'string' && fNode.roomName.trim()) ||
+        fZone?.name ||
+        'Media'
+
+      if (role === 'hardwired-luminaire') {
+        if (fZone) furnishingLitZoneIds.add(fZone.id)
+        if (!includeLighting) continue
+        const lumY = round3(Math.min(ceilingLightY, Math.max(1.6, fy || ceilingLightY)))
+        const isWallSconce = demand?.fixtureStyle === 'wall-sconce' || demand?.fixtureStyle === 'exterior-sconce'
+        const lumSpot = isWallSconce
+          ? snapPointToNearbyWall(fx, fz, Math.min(2.1, Math.max(1.5, fy || 1.75)), fRot, 1.0)
+          : { position: [round3(fx), lumY, round3(fz)] as Vec3, rotation: fRot }
+        addPlanned({
+          name: `${roomLabel} ${(demand?.label ?? rawName) || 'Architectural Light'}`,
+          position: lumSpot.position,
+          rotation: lumSpot.rotation,
+          deviceKind: 'luminaire',
+          circuitGroup: 'Lighting & Entries',
+          necRef: 'NEC 210.70(A)(1) / Furnishing Luminaire',
+          requiresGfci: false,
+          requiresAfci: occupancy === 'residential',
+          breakerAmps: occupancy === 'commercial' ? 20 : 15,
+          loadVa: Math.max(15, Math.round(demand?.loadVa ?? Number(fNode.wattageW ?? 45))),
+          boxType: isWallSconce ? 'single-gang-standard' : '4-oct-2.125',
+          wireGauge: occupancy === 'commercial' ? '12' : '14',
+          furnishingSourceId: fNode.id,
+          fixtureStyle: demand?.fixtureStyle ?? 'flush-drum',
+          ...(demand?.fixtureStyle === 'exterior-sconce' ? { isExterior: true } : {}),
+        })
+        continue
+      }
+
+      if (role === 'ceiling-projector-outlet') {
+        addPlanned({
+          name: `${roomLabel} Ceiling Projector Outlet`,
+          position: [round3(fx), round3(Math.min(ceilingLightY, Math.max(2.1, fy || ceilingLightY))), round3(fz)],
+          rotation: fRot,
+          deviceKind: 'duplex',
+          circuitGroup: 'Living & Media',
+          necRef: 'NEC 210.52 / Ceiling Projector Receptacle',
+          requiresGfci: false,
+          requiresAfci: occupancy === 'residential',
+          breakerAmps: 15,
+          loadVa: Math.max(250, Math.round(demand?.loadVa ?? Number(fNode.wattageW ?? 320))),
+          boxType: '4-oct-2.125',
+          wireGauge: '14',
+          furnishingSourceId: fNode.id,
+        })
+        continue
+      }
+
+      // TV Recessed Media Outlet, Workstation Duplex, or AV Media Outlet
+      const isRecessedTv = role === 'tv-media-outlet' && (demand?.recessed === true || itemKind === 'tv-oled-wall' || fy >= 0.85)
+      const targetMountY = isRecessedTv
+        ? round3(Math.max(1.05, Math.min(1.55, demand?.mountHeightM ?? (fy + 0.18))))
+        : 0.42
+      const snapped = snapPointToNearbyWall(fx, fz, targetMountY, fRot, 1.8)
+      const loadVa = Math.max(180, Math.round(demand?.loadVa ?? Number(fNode.wattageW ?? 180)))
+      const breakerAmps = demand?.breakerAmps === 20 || loadVa >= 450 ? 20 : 15
+      const devName =
+        role === 'tv-media-outlet'
+          ? isRecessedTv
+            ? `${roomLabel} TV Recessed Media Outlet`
+            : `${roomLabel} TV Media Outlet`
+          : role === 'workstation-outlet'
+            ? `${roomLabel} Workstation Duplex Outlet`
+            : `${roomLabel} AV Media Outlet`
+
+      // Avoid duplicating if a receptacle already sits at the exact same spot
+      const dupRecept = planned.some(
+        (p) =>
+          (p.deviceKind === 'duplex' || p.deviceKind === 'afci' || p.deviceKind === 'gfci') &&
+          Math.hypot(p.position[0] - snapped.position[0], p.position[2] - snapped.position[2]) < (isRecessedTv ? 0.4 : 0.75) &&
+          Math.abs(p.position[1] - snapped.position[1]) < 0.45,
+      )
+      if (!dupRecept) {
+        addPlanned({
+          name: devName,
+          position: snapped.position,
+          rotation: snapped.rotation,
+          deviceKind: 'duplex',
+          circuitGroup: role === 'workstation-outlet' ? 'Office & Workstations' : 'Living & Media',
+          necRef:
+            role === 'tv-media-outlet'
+              ? 'NEC 210.52(A) / Behind-TV Media Outlet'
+              : role === 'workstation-outlet'
+                ? 'NEC 210.52(A) / Workstation Receptacle'
+                : 'NEC 210.52(A) / AV Equipment Receptacle',
+          requiresGfci: false,
+          requiresAfci: occupancy === 'residential',
+          breakerAmps,
+          loadVa,
+          boxType: isRecessedTv ? 'single-gang-deep' : 'single-gang-standard',
+          wireGauge: breakerAmps >= 20 ? '12' : '14',
+          furnishingSourceId: fNode.id,
+        })
+      }
+    }
+  }
+
   // 2. Walk Walls: NEC 210.52(A)/(C) Wall-Perimeter & Kitchen Countertop Receptacles + Exterior Door Front/Back Rules
   if (bonesMode !== 'import-only') {
   for (const wall of walls) {
@@ -3832,42 +4004,30 @@ export function planNecAutoPopulate(
           }
         }
       }
-      addPlanned({
-        name: `${z.name} Ceiling Light`,
-        position: [lumX, ceilingLightY, lumZ],
-        rotation: 0,
-        deviceKind: 'luminaire',
-        circuitGroup: lightingGroup,
-        necRef:
-          lightingGroup === smokeCircuitGroup
-            ? 'NEC 210.70(A)(1) / NFPA 72 A.29.9.4'
-            : 'NEC 210.70(A)(1)',
-        requiresGfci: false,
-        requiresAfci: occupancy === 'residential',
-        breakerAmps: occupancy === 'commercial' ? 20 : 15,
-        loadVa: occupancy === 'commercial' ? 120 : 60,
-        boxType: occupancy === 'commercial' ? '4-sq-2.125' : '4-oct-2.125',
-        wireGauge: occupancy === 'commercial' ? '12' : '14',
-      })
+      // Choose room-appropriate architectural luminaire style (skip redundant generic drum if furnishings already placed hardwired light)
+      if (!furnishingLitZoneIds.has(z.id)) {
+        const roomFixtureStyle =
+          occupancy === 'commercial'
+            ? 'troffer-2x4'
+            : isGarage(cat) || isBasementOrUtility(cat)
+              ? 'shop-strip'
+              : isKitchen(cat) || /living|great\s*room|family|salon|office|study|den/i.test(z.name)
+                ? 'recessed-can'
+                : 'flush-drum'
+        const fixtureTitle =
+          roomFixtureStyle === 'recessed-can'
+            ? `${z.name} Recessed LED Light`
+            : roomFixtureStyle === 'shop-strip'
+              ? `${z.name} 4ft LED Shop Light`
+              : roomFixtureStyle === 'troffer-2x4'
+                ? `${z.name} 2x4 LED Troffer`
+                : `${z.name} Ceiling Light`
 
-      const hasExistingZoneSwitch = existingDevices.some((d) => {
-        if (d.deviceKind !== 'switch-1p' && d.deviceKind !== 'switch-3way' && d.deviceKind !== 'dimmer') return false
-        if (typeof d.name === 'string' && d.name === `${z.name} Wall Switch`) return true
-        if (!Array.isArray(d.position) || d.position.length < 3) return false
-        return pointInPolygon2D(Number(d.position[0]), Number(d.position[2]), z.polygon)
-      })
-      if (!bonesSwitchZoneIds.has(z.id) && !hasExistingZoneSwitch) {
-        const switchSpot = snapToZoneWall(z, {
-          mountY: 1.22,
-          preferNearDoor: true,
-          minTubDistM: isBathroom(cat) ? 0.96 : undefined,
-          avoidWindows: true,
-        })
         addPlanned({
-          name: `${z.name} Wall Switch`,
-          position: switchSpot.position,
-          rotation: switchSpot.rotation,
-          deviceKind: 'switch-1p',
+          name: fixtureTitle,
+          position: [lumX, ceilingLightY, lumZ],
+          rotation: 0,
+          deviceKind: 'luminaire',
           circuitGroup: lightingGroup,
           necRef:
             lightingGroup === smokeCircuitGroup
@@ -3876,10 +4036,104 @@ export function planNecAutoPopulate(
           requiresGfci: false,
           requiresAfci: occupancy === 'residential',
           breakerAmps: occupancy === 'commercial' ? 20 : 15,
+          loadVa: occupancy === 'commercial' ? 120 : 60,
+          boxType: occupancy === 'commercial' ? '4-sq-2.125' : '4-oct-2.125',
+          wireGauge: occupancy === 'commercial' ? '12' : '14',
+          fixtureStyle: roomFixtureStyle,
+        })
+      }
+
+      const hasExistingZoneSwitch = existingDevices.some((d) => {
+        if (d.deviceKind !== 'switch-1p' && d.deviceKind !== 'switch-3way' && d.deviceKind !== 'dimmer') return false
+        if (typeof d.name === 'string' && d.name === `${z.name} Wall Switch`) return true
+        if (!Array.isArray(d.position) || d.position.length < 3) return false
+        return pointInPolygon2D(Number(d.position[0]), Number(d.position[2]), z.polygon)
+      })
+      if (!bonesSwitchZoneIds.has(z.id) && !hasExistingZoneSwitch) {
+        // Count distinct doorways opening onto this zone to decide 3-way vs single-pole switching:
+        // - Hallways ALWAYS get paired 3-way switches (opposite ends)
+        // - Multi-entry rooms (>= 2 doors) or large open rooms (>= 22 m^2) get paired 3-way switches
+        // - Small single-entry rooms (1 door, < 22 m^2) get a single-pole switch
+        let zoneDoorCount = 0
+        for (const w of walls) {
+          const probeOff = w.thickness / 2 + 0.35
+          for (const op of w.openings) {
+            if (op.kind !== 'door') continue
+            const midT = (op.tMin + op.tMax) / 2
+            const dmx = w.start[0] + w.dx * midT
+            const dmz = w.start[1] + w.dz * midT
+            const zp = zoneAtPoint(zones, dmx + w.nx * probeOff, dmz + w.nz * probeOff)
+            const zn = zoneAtPoint(zones, dmx - w.nx * probeOff, dmz - w.nz * probeOff)
+            if (zp?.id === z.id || zn?.id === z.id) zoneDoorCount += 1
+          }
+        }
+        const wantsThreeWay = cat === 'hallway' || zoneDoorCount >= 2 || z.areaM2 >= 22
+
+        const switchSpot1 = snapToZoneWall(z, {
+          mountY: 1.22,
+          preferNearDoor: true,
+          minTubDistM: isBathroom(cat) ? 0.96 : undefined,
+          avoidWindows: true,
+        })
+
+        let switchSpot2: { position: Vec3; rotation: number } | null = null
+        if (wantsThreeWay) {
+          const cand2 = snapToZoneWall(z, {
+            mountY: 1.22,
+            preferNearDoor: true,
+            minTubDistM: isBathroom(cat) ? 0.96 : undefined,
+            avoidWindows: true,
+            avoidPosition: switchSpot1.position,
+            minDistFromAvoidM: 1.6,
+          })
+          const distBetween = Math.hypot(
+            cand2.position[0] - switchSpot1.position[0],
+            cand2.position[2] - switchSpot1.position[2],
+          )
+          if (distBetween >= 1.5) {
+            switchSpot2 = cand2
+          }
+        }
+
+        const useThreeWay = switchSpot2 !== null
+        const switchNecRef =
+          lightingGroup === smokeCircuitGroup
+            ? 'NEC 210.70(A)(1) / NFPA 72 A.29.9.4'
+            : useThreeWay
+              ? 'NEC 210.70(A)(1)-(2) (3-Way Multi-Entry / Hallway)'
+              : 'NEC 210.70(A)(1)'
+
+        addPlanned({
+          name: useThreeWay ? `${z.name} 3-Way Switch (Primary)` : `${z.name} Wall Switch`,
+          position: switchSpot1.position,
+          rotation: switchSpot1.rotation,
+          deviceKind: useThreeWay ? 'switch-3way' : 'switch-1p',
+          circuitGroup: lightingGroup,
+          necRef: switchNecRef,
+          requiresGfci: false,
+          requiresAfci: occupancy === 'residential',
+          breakerAmps: occupancy === 'commercial' ? 20 : 15,
           loadVa: 0,
           boxType: occupancy === 'commercial' ? '4-sq-1.5' : 'single-gang-standard',
           wireGauge: occupancy === 'commercial' ? '12' : '14',
         })
+
+        if (useThreeWay && switchSpot2) {
+          addPlanned({
+            name: `${z.name} 3-Way Switch (Secondary)`,
+            position: switchSpot2.position,
+            rotation: switchSpot2.rotation,
+            deviceKind: 'switch-3way',
+            circuitGroup: lightingGroup,
+            necRef: switchNecRef,
+            requiresGfci: false,
+            requiresAfci: occupancy === 'residential',
+            breakerAmps: occupancy === 'commercial' ? 20 : 15,
+            loadVa: 0,
+            boxType: occupancy === 'commercial' ? '4-sq-1.5' : 'single-gang-standard',
+            wireGauge: occupancy === 'commercial' ? '12' : '14',
+          })
+        }
       }
     }
   }

@@ -862,6 +862,8 @@ export const electricalAgentOperations = {
           ...(dev.bonesUserMoved ? { bonesUserMoved: true } : {}),
           ...(dev.mepSourceNodeId ? { mepSourceNodeId: dev.mepSourceNodeId } : {}),
           ...(typeof dev.mepHardwired === 'boolean' ? { mepHardwired: dev.mepHardwired } : {}),
+          ...(dev.furnishingSourceId ? { furnishingSourceId: dev.furnishingSourceId } : {}),
+          ...(dev.fixtureStyle ? { fixtureStyle: dev.fixtureStyle } : {}),
           ...(dev.loadCategory ? { loadCategory: dev.loadCategory } : {}),
         },
         position: dev.position,
