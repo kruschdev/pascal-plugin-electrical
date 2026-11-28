@@ -191,4 +191,97 @@ describe('Furnishings TV/Workstation Plugs, Light Fixture Variety & Auto 3-Way v
     const audit = auditSceneElectrical(merged)
     expect(audit.errorCount).toBe(0)
   })
+
+  test('coordinates real-world catalog:sku-item lighting fixtures and 240V EV chargers automatically', () => {
+    const scene = buildFurnishedTestHouse()
+    // Place real-world Kichler Linear Chandelier in Living Room (replaces generic ceiling drum + triggers 3-way switches!)
+    scene.cat_chd = {
+      id: 'cat_chd',
+      type: 'catalog:sku-item',
+      parentId: 'level_1',
+      visible: true,
+      sku: 'KCH-52521BK',
+      name: 'Kichler 38" 6-Light Matte Black Linear Dining Chandelier',
+      roomName: 'Living Room',
+      position: [2.8, 2.35, 3.0],
+      rotation: 0,
+      metadata: {
+        manufacturer: 'Kichler',
+        trade: 'lighting',
+        recipeId: 'lighting-chandelier-linear',
+      },
+    } as unknown as SceneNodeLike
+
+    // Place real-world Commercial Electric LED Under-Cabinet Bar in Living/Kitchen zone
+    scene.cat_uc = {
+      id: 'cat_uc',
+      type: 'catalog:sku-item',
+      parentId: 'level_1',
+      visible: true,
+      sku: 'CE-UC24-5CCT',
+      name: 'Commercial Electric 24" 5CCT LED Under-Cabinet Light Bar',
+      roomName: 'Living Room',
+      position: [0.4, 1.35, 2.0],
+      rotation: 0,
+      metadata: {
+        manufacturer: 'Commercial Electric',
+        trade: 'lighting',
+        recipeId: 'lighting-under-cabinet-bar',
+      },
+    } as unknown as SceneNodeLike
+
+    // Place real-world Tesla Wall Connector EVSE in Garage
+    scene.cat_ev = {
+      id: 'cat_ev',
+      type: 'catalog:sku-item',
+      parentId: 'level_1',
+      visible: true,
+      sku: 'TSL-WC3-48A',
+      name: 'Tesla Wall Connector Gen 3 48A EV Charger',
+      roomName: 'Garage',
+      position: [9.5, 1.25, 3.0],
+      rotation: 0,
+      metadata: {
+        manufacturer: 'Tesla',
+        trade: 'lighting',
+        recipeId: 'electrical-ev-charger',
+      },
+    } as unknown as SceneNodeLike
+
+    const plan = planNecAutoPopulate(scene, { levelId: 'level_1', occupancy: 'residential' })
+
+    // 1. Kichler chandelier wired onto lighting circuit with chandelier style & SKU tag
+    const chd = plan.devices.find((d) => d.furnishingSourceId === 'cat_chd')
+    expect(chd).toBeDefined()
+    expect(chd!.deviceKind).toBe('luminaire')
+    expect(chd!.fixtureStyle).toBe('chandelier')
+    expect(chd!.loadVa).toBe(120)
+    expect(chd!.name).toContain('KCH-52521BK')
+
+    // 2. Under-cabinet LED bar wired as under-cabinet-led device
+    const uc = plan.devices.find((d) => d.furnishingSourceId === 'cat_uc')
+    expect(uc).toBeDefined()
+    expect(uc!.deviceKind).toBe('under-cabinet-led')
+    expect(uc!.name).toContain('CE-UC24-5CCT')
+
+    // 3. No redundant auto ceiling drum dropped on top of Living Room since real-world chandelier already lights it
+    const genericLivingLum = plan.devices.find(
+      (d) => d.name.startsWith('Living Room') && d.deviceKind === 'luminaire' && !d.furnishingSourceId,
+    )
+    expect(genericLivingLum).toBeUndefined()
+
+    // 4. Living Room still receives paired 3-way switches!
+    const living3Way = plan.devices.filter((d) => d.name.startsWith('Living Room') && d.deviceKind === 'switch-3way')
+    expect(living3Way.length).toBeGreaterThanOrEqual(2)
+
+    // 5. Tesla Wall Connector automatically provisions dedicated 240V 60A EVSE circuit
+    const evse = plan.devices.find((d) => d.furnishingSourceId === 'cat_ev')
+    expect(evse).toBeDefined()
+    expect(evse!.deviceKind).toBe('evse')
+    expect(evse!.breakerAmps).toBe(60)
+    expect(evse!.poles).toBe(2)
+    expect(evse!.loadVa).toBe(11520)
+    // NEC 310.16 60°C NM-B ampacity automatically upsizes 60A continuous EVSE circuit to #4 AWG copper
+    expect(evse!.wireGauge).toBe('4')
+  })
 })

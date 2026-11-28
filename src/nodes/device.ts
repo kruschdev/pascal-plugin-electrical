@@ -384,7 +384,14 @@ export const electricalDeviceRenderDefinition: NodeDefinition<typeof ElectricalD
     snappable: {},
   },
   geometry: buildElectricalDeviceGeometry,
-  geometryKey: (n) => JSON.stringify([n.deviceKind, n.boxType, n.occupancy, n.breakerAmps]),
+  geometryKey: (n) =>
+    JSON.stringify([
+      n.deviceKind,
+      n.boxType,
+      n.occupancy,
+      n.breakerAmps,
+      (n.metadata as { fixtureStyle?: string } | undefined)?.fixtureStyle ?? '',
+    ]),
   ports: getElectricalDevicePorts,
   floorplan: buildElectricalDeviceFloorplan,
   presentation: {

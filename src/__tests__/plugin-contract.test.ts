@@ -567,4 +567,45 @@ describe('Pascal Plugin API v1 Conformance & Agent Operations (E-014 / E-016)', 
     const auditOut = electricalAgentOperations.electrical_audit_nec(nodes)
     expect(auditOut.result.errorCount).toBe(0)
   })
+
+  test('ceiling-fan placement avoids doorway corners in concave overlapping Room N zones and keeps >= 1.15m wall clearance', () => {
+    const scene: Record<string, SceneNodeLike> = {
+      level_1: { id: 'level_1', type: 'level', height: 3.1 },
+      w_n: { id: 'w_n', type: 'wall', parentId: 'level_1', start: [-9.5, -6.5], end: [3.2, -6.5], height: 3.1, thickness: 0.16 },
+      w_s: { id: 'w_s', type: 'wall', parentId: 'level_1', start: [-3.5, -1.5], end: [3.2, -1.5], height: 3.1, thickness: 0.16 },
+      w_e: { id: 'w_e', type: 'wall', parentId: 'level_1', start: [3.2, -6.5], end: [3.2, -1.5], height: 3.1, thickness: 0.16 },
+      w_w: { id: 'w_w', type: 'wall', parentId: 'level_1', start: [-9.5, -6.5], end: [-9.5, 2.5], height: 3.1, thickness: 0.16 },
+      w_pantry: { id: 'w_pantry', type: 'wall', parentId: 'level_1', start: [-3.5, -6.5], end: [-3.5, -3.4], height: 3.1, thickness: 0.16 },
+      z_great: {
+        id: 'z_great',
+        type: 'zone',
+        parentId: 'level_1',
+        name: 'Great Room & Kitchen',
+        polygon: [[-3.5, -6.5], [3.2, -6.5], [3.2, -1.5], [-3.5, -1.5]],
+      },
+      // Overlapping auto-detected concave L-shaped Room 1 whose centroid sits near the doorway at (-3.3, -2.5)
+      z_auto: {
+        id: 'z_auto',
+        type: 'zone',
+        parentId: 'level_1',
+        name: 'Room 1',
+        polygon: [[-9.5, -6.5], [3.2, -6.5], [3.2, -1.5], [-3.5, -1.5], [-3.5, 2.5], [-9.5, 2.5]],
+      },
+      light_great: {
+        id: 'light_great',
+        type: 'electrical:device',
+        parentId: 'level_1',
+        deviceKind: 'luminaire',
+        position: [-0.15, 3.06, -4.0],
+      },
+    }
+
+    const placed = findNextWallPlacement(scene, 'level_1', { deviceKind: 'ceiling-fan' })
+    expect(placed.zoneName).toBe('Great Room & Kitchen')
+    // Must stay inside Great Room & Kitchen with >= 1.15 m clearance from Pantry Wall doorway (x = -3.5) and outer walls
+    expect(placed.position[0]).toBeGreaterThanOrEqual(-3.5 + 1.15)
+    expect(placed.position[0]).toBeLessThanOrEqual(3.2 - 1.15)
+    expect(placed.position[2]).toBeGreaterThanOrEqual(-6.5 + 1.15)
+    expect(placed.position[2]).toBeLessThanOrEqual(-1.5 - 1.15)
+  })
 })

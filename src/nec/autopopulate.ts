@@ -134,9 +134,12 @@ export type PlannedDeviceSpec = {
     | 'afci'
     | 'weatherproof-gfci'
     | 'dedicated-240v'
+    | 'evse'
     | 'switch-1p'
     | 'switch-3way'
     | 'luminaire'
+    | 'ceiling-fan'
+    | 'under-cabinet-led'
     | 'smoke-co'
   occupancy: OccupancyType
   circuitGroup: string
@@ -3289,11 +3292,12 @@ export function planNecAutoPopulate(
       if (!belongsToLevel(nodes, fNode, levelId)) continue
 
       const isFurnishingNode = fNode.type === 'furnishings:electronics' || fNode.type === 'furnishings:item'
+      const isCatalogSkuNode = fNode.type === 'catalog:sku-item'
       const rawName = String(fNode.name ?? (fNode.asset as { name?: string } | undefined)?.name ?? '')
       const isNativeTvItem =
         (fNode.type === 'item' || fNode.type === 'procedural-item') &&
         /\b(tv|television|oled|flat\s*screen|smart\s*tv)\b/i.test(rawName)
-      if (!isFurnishingNode && !isNativeTvItem) continue
+      if (!isFurnishingNode && !isCatalogSkuNode && !isNativeTvItem) continue
 
       const fPos = Array.isArray(fNode.position) && fNode.position.length >= 3 ? fNode.position : null
       if (!fPos) continue
@@ -3303,53 +3307,161 @@ export function planNecAutoPopulate(
       if (!Number.isFinite(fx) || !Number.isFinite(fy) || !Number.isFinite(fz)) continue
       const fRot = typeof fNode.rotation === 'number' && Number.isFinite(fNode.rotation) ? fNode.rotation : 0
 
+      // Resolve real-world `@kruschdev/pascal-plugin-catalog` lighting & EVSE SKUs
+      const fMeta = (fNode.metadata as Record<string, unknown> | undefined) ?? undefined
+      const catalogSku = isCatalogSkuNode ? String(fNode.sku ?? '').trim() : ''
+      const catalogRecipeId = isCatalogSkuNode
+        ? String(fNode.customRecipeId ?? fMeta?.recipeId ?? '').toLowerCase()
+        : ''
+      const catalogTrade = isCatalogSkuNode
+        ? String(fNode.customTrade ?? fMeta?.trade ?? '').toLowerCase()
+        : ''
+
+      const isCatalogEvCharger =
+        isCatalogSkuNode &&
+        (catalogRecipeId === 'electrical-ev-charger' ||
+          /\b(ev\s*charger|evse|wall\s*connector|chargepoint|wallbox|grizzl|emporia|autel\s*maxicharger)\b/i.test(rawName) ||
+          /^(TSL-WC|CHG-CPH|WBX-|EMP-EV|GRZ-|LEV-EV|AUT-MX|FLO-G5|BLK-HQ|SQD-EV|SIE-VC)/i.test(catalogSku))
+
+      const isCatalogLightingSku =
+        isCatalogSkuNode &&
+        !isCatalogEvCharger &&
+        (catalogTrade === 'lighting' ||
+          catalogRecipeId.startsWith('lighting-') ||
+          /\b(chandelier|pendant|recessed|sconce|flush\s*mount|ceiling\s*fan|track\s*light|under[- ]?cabinet|vanity\s*light|lantern)\b/i.test(
+            rawName,
+          ))
+
+      if (isCatalogSkuNode && !isCatalogLightingSku && !isCatalogEvCharger) continue
+
       const demand = (fNode.electricalDemand as FurnishingDemand | undefined) ?? undefined
       const itemKind = String(fNode.itemKind ?? '')
-      const role =
-        demand?.role ??
-        (itemKind === 'tv-oled-wall' || itemKind === 'tv-oled-stand' || isNativeTvItem
-          ? 'tv-media-outlet'
-          : itemKind === 'projector-ceiling'
-            ? 'ceiling-projector-outlet'
-            : itemKind.startsWith('desktop-pc-') || itemKind === 'laptop-dock-setup'
-              ? 'workstation-outlet'
-              : itemKind === 'av-receiver-rack' || itemKind === 'subwoofer-powered'
-                ? 'av-outlet'
-                : itemKind.startsWith('light-')
-                  ? 'hardwired-luminaire'
-                  : '')
+      const role = isCatalogEvCharger
+        ? 'catalog-evse'
+        : isCatalogLightingSku
+          ? 'hardwired-luminaire'
+          : (demand?.role ??
+            (itemKind === 'tv-oled-wall' || itemKind === 'tv-oled-stand' || isNativeTvItem
+              ? 'tv-media-outlet'
+              : itemKind === 'projector-ceiling'
+                ? 'ceiling-projector-outlet'
+                : itemKind.startsWith('desktop-pc-') || itemKind === 'laptop-dock-setup'
+                  ? 'workstation-outlet'
+                  : itemKind === 'av-receiver-rack' || itemKind === 'subwoofer-powered'
+                    ? 'av-outlet'
+                    : itemKind.startsWith('light-')
+                      ? 'hardwired-luminaire'
+                      : ''))
       if (!role) continue
 
       const fZone = zoneAtPoint(zones, fx, fz)
       const roomLabel =
-        (typeof fNode.roomName === 'string' && fNode.roomName.trim()) ||
-        fZone?.name ||
-        'Media'
+        (typeof fNode.roomName === 'string' && fNode.roomName.trim() && fNode.roomName.trim() !== 'Unassigned')
+          ? fNode.roomName.trim()
+          : (fZone?.name || 'Media')
+
+      if (role === 'catalog-evse') {
+        const evSpot = snapPointToNearbyWall(fx, fz, Math.min(1.5, Math.max(1.05, fy || 1.22)), fRot, 1.8)
+        const is60A = /48a|60a|wc3|cph50/i.test(`${catalogSku} ${rawName}`)
+        const breakerAmps = is60A ? 60 : 50
+        const loadVa = is60A ? 11520 : 9600
+        const dupEv = planned.some(
+          (p) =>
+            p.deviceKind === 'evse' &&
+            Math.hypot(p.position[0] - evSpot.position[0], p.position[2] - evSpot.position[2]) < 1.2,
+        )
+        if (!dupEv) {
+          addPlanned({
+            name: `${roomLabel} ${rawName || catalogSku || 'EV Charger'} (240V ${breakerAmps}A)`,
+            position: evSpot.position,
+            rotation: evSpot.rotation,
+            deviceKind: 'evse',
+            circuitGroup: 'EV Charging (NEC 625)',
+            necRef: `NEC 625.41 / Real-World EVSE SKU (${catalogSku || 'EVSE'})`,
+            requiresGfci: !is60A,
+            requiresAfci: false,
+            breakerAmps,
+            poles: 2,
+            loadVa,
+            continuous: true,
+            boxType: 'two-gang-standard',
+            wireGauge: '6',
+            furnishingSourceId: fNode.id,
+          })
+        }
+        continue
+      }
 
       if (role === 'hardwired-luminaire') {
         if (fZone) furnishingLitZoneIds.add(fZone.id)
         if (!includeLighting) continue
+        // Resolve style & load from either furnishing electricalDemand or real-world lighting SKU metadata
+        let resolvedStyle = demand?.fixtureStyle ?? ''
+        let resolvedLoadVa = demand?.loadVa ?? Number(fNode.wattageW ?? 0)
+        let resolvedDeviceKind: PlannedDeviceSpec['deviceKind'] = 'luminaire'
+        if (isCatalogLightingSku && !resolvedStyle) {
+          const hint = `${catalogRecipeId} ${rawName}`.toLowerCase()
+          if (hint.includes('recessed') || hint.includes('wafer') || hint.includes('canless')) {
+            resolvedStyle = 'recessed-can'
+            resolvedLoadVa = resolvedLoadVa || 15
+          } else if (hint.includes('ceiling-fan') || hint.includes('ceiling fan')) {
+            resolvedStyle = 'ceiling-fan'
+            resolvedDeviceKind = 'ceiling-fan'
+            resolvedLoadVa = resolvedLoadVa || 75
+          } else if (hint.includes('exterior') || hint.includes('outdoor') || hint.includes('lantern')) {
+            resolvedStyle = 'exterior-sconce'
+            resolvedLoadVa = resolvedLoadVa || 40
+          } else if (hint.includes('sconce') || hint.includes('vanity')) {
+            resolvedStyle = 'wall-sconce'
+            resolvedLoadVa = resolvedLoadVa || 60
+          } else if (hint.includes('track')) {
+            resolvedStyle = 'track-spotlight'
+            resolvedLoadVa = resolvedLoadVa || 65
+          } else if (hint.includes('under-cabinet') || hint.includes('under cabinet') || hint.includes('undercab')) {
+            resolvedStyle = 'shop-strip'
+            resolvedDeviceKind = 'under-cabinet-led'
+            resolvedLoadVa = resolvedLoadVa || 25
+          } else if (hint.includes('chandelier')) {
+            resolvedStyle = 'chandelier'
+            resolvedLoadVa = resolvedLoadVa || 120
+          } else if (hint.includes('pendant')) {
+            resolvedStyle = 'pendant'
+            resolvedLoadVa = resolvedLoadVa || 60
+          } else {
+            resolvedStyle = 'flush-drum'
+            resolvedLoadVa = resolvedLoadVa || 45
+          }
+        }
+        resolvedStyle = resolvedStyle || 'flush-drum'
+        resolvedLoadVa = Math.max(15, Math.round(resolvedLoadVa || 45))
+
         const lumY = round3(Math.min(ceilingLightY, Math.max(1.6, fy || ceilingLightY)))
-        const isWallSconce = demand?.fixtureStyle === 'wall-sconce' || demand?.fixtureStyle === 'exterior-sconce'
+        const isWallSconce = resolvedStyle === 'wall-sconce' || resolvedStyle === 'exterior-sconce'
+        const isUnderCab = resolvedDeviceKind === 'under-cabinet-led'
         const lumSpot = isWallSconce
           ? snapPointToNearbyWall(fx, fz, Math.min(2.1, Math.max(1.5, fy || 1.75)), fRot, 1.0)
-          : { position: [round3(fx), lumY, round3(fz)] as Vec3, rotation: fRot }
+          : isUnderCab
+            ? snapPointToNearbyWall(fx, fz, Math.min(1.55, Math.max(1.15, fy || 1.35)), fRot, 1.0)
+            : { position: [round3(fx), lumY, round3(fz)] as Vec3, rotation: fRot }
+        const skuSuffix = catalogSku ? ` [${catalogSku}]` : ''
         addPlanned({
-          name: `${roomLabel} ${(demand?.label ?? rawName) || 'Architectural Light'}`,
+          name: `${roomLabel} ${(demand?.label ?? rawName) || 'Architectural Light'}${skuSuffix}`,
           position: lumSpot.position,
           rotation: lumSpot.rotation,
-          deviceKind: 'luminaire',
+          deviceKind: resolvedDeviceKind,
           circuitGroup: 'Lighting & Entries',
-          necRef: 'NEC 210.70(A)(1) / Furnishing Luminaire',
+          necRef: isCatalogLightingSku
+            ? `NEC 210.70(A)(1) / Real-World Lighting SKU (${catalogSku || 'Catalog'})`
+            : 'NEC 210.70(A)(1) / Furnishing Luminaire',
           requiresGfci: false,
           requiresAfci: occupancy === 'residential',
           breakerAmps: occupancy === 'commercial' ? 20 : 15,
-          loadVa: Math.max(15, Math.round(demand?.loadVa ?? Number(fNode.wattageW ?? 45))),
-          boxType: isWallSconce ? 'single-gang-standard' : '4-oct-2.125',
+          loadVa: resolvedLoadVa,
+          boxType: isWallSconce || isUnderCab ? 'single-gang-standard' : '4-oct-2.125',
           wireGauge: occupancy === 'commercial' ? '12' : '14',
           furnishingSourceId: fNode.id,
-          fixtureStyle: demand?.fixtureStyle ?? 'flush-drum',
-          ...(demand?.fixtureStyle === 'exterior-sconce' ? { isExterior: true } : {}),
+          fixtureStyle: resolvedStyle,
+          ...(resolvedStyle === 'exterior-sconce' ? { isExterior: true } : {}),
         })
         continue
       }
@@ -5289,30 +5401,110 @@ export function findNextWallPlacement(
 
   // Room-interior placement for ceiling-centered fixtures (ceiling-fan, smoke-co, luminaire) & floor boxes
   if (kind === 'ceiling-fan' || kind === 'smoke-co' || kind === 'luminaire' || kind === 'floor-box') {
+    const isGenericAutoRoom = (name: string): boolean => /^room\s*\d+$/i.test(name.trim())
+    const minDistToWalls = (px: number, pz: number): number => {
+      if (walls.length === 0) return 99
+      let minD = Number.POSITIVE_INFINITY
+      for (const w of walls) {
+        const vx = w.end[0] - w.start[0]
+        const vz = w.end[1] - w.start[1]
+        const lenSq = vx * vx + vz * vz
+        const t = lenSq > 1e-8 ? Math.max(0, Math.min(1, ((px - w.start[0]) * vx + (pz - w.start[1]) * vz) / lenSq)) : 0
+        const cx = w.start[0] + vx * t
+        const cz = w.start[1] + vz * t
+        const d = Math.max(0, Math.hypot(px - cx, pz - cz) - w.thickness / 2)
+        if (d < minD) minD = d
+      }
+      return minD
+    }
+    const minCeilingFixtureSpacing = kind === 'ceiling-fan' ? 0.95 : 0.52
+    const requiredWallClearance = kind === 'ceiling-fan' ? 1.15 : 0.5
+    const isCeilingCrowded = (pos: Vec3): boolean => {
+      if (isOccupied(pos, 0)) return true
+      if (kind !== 'ceiling-fan') return false
+      for (const d of existingDevices) {
+        if (!Array.isArray(d.position) || d.position.length < 3) continue
+        const ey = Number(d.position[1])
+        if (Math.abs(ey - pos[1]) > 0.65) continue
+        if (Math.hypot(Number(d.position[0]) - pos[0], Number(d.position[2]) - pos[2]) < minCeilingFixtureSpacing) {
+          return true
+        }
+      }
+      return false
+    }
+    const fanRoomRank = (z: ZoneInfo): number => {
+      if (kind !== 'ceiling-fan') return isGenericAutoRoom(z.name) ? 0 : 1
+      if (isGenericAutoRoom(z.name)) return 1
+      if (isGarage(z.category) || isBathroom(z.category) || z.category === 'closet' || z.category === 'utility' || z.category === 'hallway') {
+        return 0
+      }
+      return 3
+    }
+
     const interiorZones = zones.filter((z) => !isOutdoorCategory(z.category))
     const prioritized = [...interiorZones].sort((a, b) => {
       const aPref = options.preferredZoneId && a.id === options.preferredZoneId ? 1 : 0
       const bPref = options.preferredZoneId && b.id === options.preferredZoneId ? 1 : 0
       if (aPref !== bPref) return bPref - aPref
+      const rDiff = fanRoomRank(b) - fanRoomRank(a)
+      if (rDiff !== 0) return rDiff
       return b.areaM2 - a.areaM2
     })
+
     for (const z of prioritized) {
-      const offsets: Array<[number, number]> = [
-        [0, 0],
-        [0.65, 0],
-        [-0.65, 0],
-        [0, 0.65],
-        [0, -0.65],
+      const candidates: Array<[number, number]> = [
+        [z.centroid[0], z.centroid[1]],
+        [z.centroid[0] + 0.95, z.centroid[1]],
+        [z.centroid[0] - 0.95, z.centroid[1]],
+        [z.centroid[0], z.centroid[1] + 0.95],
+        [z.centroid[0], z.centroid[1] - 0.95],
+        [z.centroid[0] + 1.25, z.centroid[1]],
+        [z.centroid[0] - 1.25, z.centroid[1]],
+        [z.centroid[0], z.centroid[1] + 1.25],
+        [z.centroid[0], z.centroid[1] - 1.25],
       ]
-      for (const [ox, oz] of offsets) {
-        const px = round3(z.centroid[0] + ox)
-        const pz = round3(z.centroid[1] + oz)
-        if (!zoneAtPoint(zones, px, pz)) continue
+      // Sample an interior grid across the room polygon so concave/L-shaped rooms never trap ceiling fans in doorway corners
+      let minX = Number.POSITIVE_INFINITY
+      let maxX = Number.NEGATIVE_INFINITY
+      let minZ = Number.POSITIVE_INFINITY
+      let maxZ = Number.NEGATIVE_INFINITY
+      for (const [vx, vz] of z.polygon) {
+        if (vx < minX) minX = vx
+        if (vx > maxX) maxX = vx
+        if (vz < minZ) minZ = vz
+        if (vz > maxZ) maxZ = vz
+      }
+      const gridN = 6
+      if (Number.isFinite(minX) && maxX - minX > 0.5 && maxZ - minZ > 0.5) {
+        for (let ix = 1; ix < gridN; ix++) {
+          for (let iz = 1; iz < gridN; iz++) {
+            candidates.push([
+              minX + ((maxX - minX) * ix) / gridN,
+              minZ + ((maxZ - minZ) * iz) / gridN,
+            ])
+          }
+        }
+      }
+
+      let bestCeiling: { pos: Vec3; score: number; wallClear: number } | null = null
+      for (const [rawX, rawZ] of candidates) {
+        const px = round3(rawX)
+        const pz = round3(rawZ)
+        if (!pointInPolygon2D(px, pz, z.polygon)) continue
         if (wetCheckRole && !checkWetFixtureCompliance(px, mountY, pz, wetCheckRole, z.id).ok) continue
         const pos: Vec3 = [px, mountY, pz]
-        if (!isOccupied(pos, 0)) {
-          return { position: pos, rotation: 0, zoneName: z.name }
+        if (isCeilingCrowded(pos)) continue
+        const wallClear = minDistToWalls(px, pz)
+        if (kind === 'ceiling-fan' && wallClear < 0.85) continue
+        const distCenter = Math.hypot(px - z.centroid[0], pz - z.centroid[1])
+        const meetsClearance = wallClear >= requiredWallClearance ? 1000 : 0
+        const score = meetsClearance + Math.min(wallClear, 2.5) * 12 - distCenter * 0.8
+        if (!bestCeiling || score > bestCeiling.score) {
+          bestCeiling = { pos, score, wallClear }
         }
+      }
+      if (bestCeiling) {
+        return { position: bestCeiling.pos, rotation: 0, zoneName: z.name }
       }
     }
   }
