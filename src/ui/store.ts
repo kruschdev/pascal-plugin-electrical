@@ -1,3 +1,5 @@
+'use client'
+
 /**
  * Plugin-local Zustand store (`krusch:electrical`).
  * Never extends or mutates Pascal's `useScene`, `useEditor`, or `useViewer` stores.

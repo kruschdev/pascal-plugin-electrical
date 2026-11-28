@@ -1,13 +1,14 @@
 # Pascal Plugin Electrical (`@kruschdev/pascal-plugin-electrical`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](./LICENSE)
+[![Live on Pascal](https://img.shields.io/badge/Live_on-editor.pascal.app-0ea5e9.svg)](https://editor.pascal.app)
 [![npm version](https://img.shields.io/npm/v/@kruschdev/pascal-plugin-electrical?color=cb3837)](https://www.npmjs.com/package/@kruschdev/pascal-plugin-electrical)
 [![Pascal Plugin API v1](https://img.shields.io/badge/Pascal_Plugin_API-v1-38bdf8.svg)](https://github.com/pascalorg/editor)
 [![Kernel](https://img.shields.io/badge/Kernel-%40kruschdev%2Fpascal--mep--kernel-a78bfa.svg)](https://github.com/kruschdev/pascal-mep-kernel)
 [![3D CAD Models](https://img.shields.io/badge/MIT_3D_CAD_Models-50_.glb-10b981.svg)](./docs/CAD-CATALOG.md)
 [![NEC Tests](https://img.shields.io/badge/Tests-135%2F135_Passing-22c55e.svg)](./src/__tests__)
 
-An open-source, MIT-licensed **Residential and Commercial NEC Electrical** plugin for [Pascal Editor](https://github.com/pascalorg/editor).
+An open-source, MIT-licensed **Residential and Commercial NEC Electrical** plugin for [Pascal Editor](https://github.com/pascalorg/editor), now available live as an opt-in plugin on [editor.pascal.app](https://editor.pascal.app).
 
 I built this as a standalone external plugin implementing Pascal's full Plugin API v1 contract (`E-014`, `E-016`, `E-017`) on top of [`@kruschdev/pascal-mep-kernel`](https://github.com/kruschdev/pascal-mep-kernel) so it installs cleanly alongside any Pascal host (including `editor.pascal.app` via pinned GitHub commit SHA) without requiring upstream core merges. Verified with `135 / 135` unit tests (`2,343` assertions), `5 / 5` entry boundary gates, and audited across `246` real public Pascal buildings (`0` crashes, `0/0/0/0` errors on two-story Aymeric House with `0` glass cuts and `0` courtyard crossings).
 
