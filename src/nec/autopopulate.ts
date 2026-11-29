@@ -3391,9 +3391,9 @@ export function planNecAutoPopulate(
 
       const isCatalogEvCharger =
         isCatalogSkuNode &&
-        !/\b(microinverter|inverter)\b/i.test(rawName) &&
+        !/\b(microinverter|inverter|combiner|battery|camera|floodlight)\b/i.test(rawName) &&
         (catalogRecipeId === 'electrical-ev-charger' ||
-          /\b(ev\s*charger|evse|wall\s*connector|chargepoint|wallbox|grizzl|emporia|autel\s*maxicharger|blink|ford|rivian|clippercreek|enphase|juicebox)\b/i.test(
+          /\b(ev\s*charger|evse|wall\s*connector|chargepoint|wallbox|grizzl|emporia\s*(ev|charger)|autel\s*maxicharger|blink\s*hq|ford\s*(charge|connected)|rivian\s*(wall\s*)?charger|clippercreek|enphase\s*(iq\s*)?(ev|charger|hcs)|juicebox)\b/i.test(
             rawName,
           ) ||
           /^(TSL-WC|CHG-CPH|WBX-|EMP-EV|GRZ-|LEV-EV|AUT-MX|FLO-G5|BLK-HQ|SQD-EV|SIE-VC)/i.test(catalogSku))
@@ -3559,14 +3559,6 @@ export function planNecAutoPopulate(
           resolvedStyle === 'exterior-sconce' ||
           resolvedStyle === 'wall-pack'
         const isUnderCab = resolvedDeviceKind === 'under-cabinet-led'
-        if (
-          fZone &&
-          (resolvedDeviceKind === 'luminaire' || resolvedDeviceKind === 'ceiling-fan') &&
-          !isWallSconce &&
-          resolvedStyle !== 'exterior-sconce'
-        ) {
-          furnishingLitZoneIds.add(fZone.id)
-        }
         const lumSpot = isWallSconce
           ? snapPointToNearbyWall(fx, fz, Math.min(2.1, Math.max(1.5, fy || 1.75)), fRot, 1.0, {
               fZone,
@@ -3579,7 +3571,7 @@ export function planNecAutoPopulate(
               })
             : { position: [round3(fx), lumY, round3(fz)] as Vec3, rotation: fRot }
         const skuSuffix = catalogSku ? ` [${catalogSku}]` : ''
-        addPlanned({
+        const addedLum = addPlanned({
           name: `${roomLabel} ${(demand?.label ?? rawName) || 'Architectural Light'}${skuSuffix}`,
           position: lumSpot.position,
           rotation: lumSpot.rotation,
@@ -3596,8 +3588,17 @@ export function planNecAutoPopulate(
           wireGauge: occupancy === 'commercial' ? '12' : '14',
           furnishingSourceId: fNode.id,
           fixtureStyle: resolvedStyle,
-          ...(resolvedStyle === 'exterior-sconce' || resolvedStyle === 'wall-pack' ? { isExterior: true } : {}),
+          ...(resolvedStyle === 'exterior-sconce' || inOutdoorZone ? { isExterior: true } : {}),
         })
+        if (
+          addedLum &&
+          fZone &&
+          (resolvedDeviceKind === 'luminaire' || resolvedDeviceKind === 'ceiling-fan') &&
+          !isWallSconce &&
+          resolvedStyle !== 'exterior-sconce'
+        ) {
+          furnishingLitZoneIds.add(fZone.id)
+        }
         continue
       }
 
