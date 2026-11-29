@@ -133,6 +133,7 @@ export type PlannedDeviceSpec = {
     | 'gfci'
     | 'afci'
     | 'weatherproof-gfci'
+    | 'floor-box'
     | 'dedicated-240v'
     | 'evse'
     | 'switch-1p'
@@ -1664,7 +1665,10 @@ export function planNecAutoPopulate(
       occupancy,
       ...resolved,
       poles: resolved.poles ?? 1,
-      continuous: resolved.continuous ?? (resolved.deviceKind === 'luminaire' && occupancy === 'commercial'),
+      continuous:
+        resolved.continuous ??
+        ((resolved.deviceKind === 'luminaire' || resolved.deviceKind === 'under-cabinet-led') &&
+          occupancy === 'commercial'),
     })
     return true
   }
@@ -1683,31 +1687,38 @@ export function planNecAutoPopulate(
       role?: 'receptacle' | 'switch'
       avoidPosition?: Vec3
       minDistFromAvoidM?: number
+      avoidDoorId?: string
     },
-  ): { position: Vec3; rotation: number } => {
+  ): { position: Vec3; rotation: number; doorId?: string } => {
     const avoidWin = opts.avoidWindows ?? opts.mountY >= 0.95
     const minTub = opts.minTubDistM ?? 0
     const spotRole: 'receptacle' | 'switch' = opts.role ?? (opts.preferNearDoor ? 'switch' : 'receptacle')
     const tooCloseToAvoid = (x: number, zCoord: number): boolean => {
       if (!opts.avoidPosition) return false
-      const minD = opts.minDistFromAvoidM ?? 1.5
+      const minD = opts.minDistFromAvoidM ?? 1.6
       return Math.hypot(x - opts.avoidPosition[0], zCoord - opts.avoidPosition[2]) < minD
     }
 
     // Pass 1: For room entry switches, snap flush beside a door jamb opening into this room
     if (opts.preferNearDoor) {
-      let bestDoorSpot: { pos: Vec3; rot: number; score: number } | null = null
+      let bestDoorSpot: { pos: Vec3; rot: number; score: number; doorId: string } | null = null
       for (const wall of walls) {
         const faceOff = wall.thickness / 2 + WALL_DEVICE_OFFSET_M
         const probeOff = wall.thickness / 2 + 0.32
         for (const op of wall.openings) {
           if (op.kind !== 'door') continue
+          if (opts.avoidDoorId && op.node.id === opts.avoidDoorId) continue
           const doorMidT = (op.tMin + op.tMax) / 2
           const dmx = wall.start[0] + wall.dx * doorMidT
           const dmz = wall.start[1] + wall.dz * doorMidT
+          const doorName = typeof op.node.name === 'string' ? op.node.name : ''
           for (const sign of [1, -1] as const) {
             const pZone = zoneAtPoint(zones, dmx + wall.nx * sign * probeOff, dmz + wall.nz * sign * probeOff)
             if (pZone?.id !== z.id) continue
+            const oppZone = zoneAtPoint(zones, dmx - wall.nx * sign * probeOff, dmz - wall.nz * sign * probeOff)
+            const isReachInClosetDoor =
+              !CLOSET_PATTERN.test(z.category) &&
+              ((oppZone !== null && CLOSET_PATTERN.test(oppZone.category)) || CLOSET_PATTERN.test(doorName))
             const candidateTs = [op.tMax + 0.2, op.tMin - 0.2, op.tMax + 0.55, op.tMin - 0.55, op.tMax + 0.9, op.tMin - 0.9]
             for (const rawT of candidateTs) {
               if (rawT < 0.16 || rawT > wall.length - 0.16) continue
@@ -1731,16 +1742,19 @@ export function planNecAutoPopulate(
               const clearOfRiser = !riserHitsBlockingMep(cxW, opts.mountY, czW)
               if (!clearOfEquip) continue
               const score =
-                (clearOfRiser ? 120 : 0) + (clearOfExisting ? 100 : 0) - Math.abs(rawT - doorMidT)
+                (clearOfRiser ? 120 : 0) +
+                (clearOfExisting ? 100 : 0) +
+                (isReachInClosetDoor ? -120 : 0) -
+                Math.abs(rawT - doorMidT)
               if (!bestDoorSpot || score > bestDoorSpot.score) {
-                bestDoorSpot = { pos, rot, score }
+                bestDoorSpot = { pos, rot, score, doorId: op.node.id }
               }
             }
           }
         }
       }
       if (bestDoorSpot && bestDoorSpot.score >= 50) {
-        return { position: bestDoorSpot.pos, rotation: bestDoorSpot.rot }
+        return { position: bestDoorSpot.pos, rotation: bestDoorSpot.rot, doorId: bestDoorSpot.doorId }
       }
     }
 
@@ -1889,6 +1903,7 @@ export function planNecAutoPopulate(
         const inSign = pointInPolygon2D(mx + nx * 0.12, mz + nz * 0.12, poly) ? 1 : -1
         const wx = round3(mx + nx * inSign * 0.06)
         const wz = round3(mz + nz * inSign * 0.06)
+        if (tooCloseToAvoid(wx, wz)) continue
         const wet = checkWetFixtureCompliance(wx, opts.mountY, wz, spotRole, z.id)
         const tubDist = wet.minTubDist
         const rot = Math.atan2(nx * inSign, nz * inSign)
@@ -2002,44 +2017,85 @@ export function planNecAutoPopulate(
     return best ? { position: best.pos, rotation: best.rot } : null
   }
 
-  // Helper: snap an arbitrary point (e.g. stair landing device) to the nearest wall within `maxDistM` if available
+  // Helper: snap an arbitrary point (e.g. stair landing device, behind-TV outlet, EVSE) to the nearest wall within `maxDistM` if available
   const snapPointToNearbyWall = (
     px: number,
     pz: number,
     mountY: number,
     fallbackRot: number,
     maxDistM = 1.2,
-  ): { position: Vec3; rotation: number } => {
+    ctx?: {
+      fZone?: ZoneInfo | null
+      avoidWindows?: boolean
+      kind?: PlannedDeviceSpec['deviceKind']
+    },
+  ): { position: Vec3; rotation: number; snappedToWall: boolean } => {
+    const avoidWin = ctx?.avoidWindows ?? mountY >= 0.9
+    const fZone = ctx?.fZone ?? null
+    const spotRole: 'receptacle' | 'switch' | 'luminaire' =
+      ctx?.kind === 'switch-1p' || ctx?.kind === 'switch-3way'
+        ? 'switch'
+        : ctx?.kind === 'luminaire' || ctx?.kind === 'ceiling-fan' || ctx?.kind === 'under-cabinet-led'
+          ? 'luminaire'
+          : 'receptacle'
     let best: { pos: Vec3; rot: number; score: number } | null = null
     for (const wall of walls) {
       const baseT = Math.max(
         0.18,
         Math.min(wall.length - 0.18, (px - wall.start[0]) * wall.dx + (pz - wall.start[1]) * wall.dz),
       )
+      const baseCx = wall.start[0] + wall.dx * baseT
+      const baseCz = wall.start[1] + wall.dz * baseT
+      if (Math.hypot(px - baseCx, pz - baseCz) > maxDistM) continue
       const faceOff = wall.thickness / 2 + WALL_DEVICE_OFFSET_M
+      const probeOff = wall.thickness / 2 + 0.3
       for (const dt of [0, 0.55, -0.55, 1.1, -1.1]) {
         const t = baseT + dt
         if (t < 0.18 || t > wall.length - 0.18) continue
-        const hitsDoor = wall.openings.some((o) => o.kind === 'door' && t > o.tMin && t < o.tMax)
-        if (hitsDoor) continue
+        const hitsOpening = wall.openings.some(
+          (o) =>
+            (o.kind === 'door' && t > o.tMin && t < o.tMax) ||
+            (avoidWin &&
+              o.kind === 'window' &&
+              t > o.tMin &&
+              t < o.tMax &&
+              mountY >= o.sillY - 0.12 &&
+              mountY <= o.headY + 0.12),
+        )
+        if (hitsOpening) continue
         const cxW = wall.start[0] + wall.dx * t
         const czW = wall.start[1] + wall.dz * t
         const d = Math.hypot(px - cxW, pz - czW)
         if (d > maxDistM + Math.abs(dt)) continue
-        const side: 1 | -1 = (px - cxW) * wall.nx + (pz - czW) * wall.nz >= 0 ? 1 : -1
-        const wx = round3(cxW + wall.nx * side * faceOff)
-        const wz = round3(czW + wall.nz * side * faceOff)
-        const rot = side === 1 ? wall.yaw : wall.yaw + Math.PI
-        const pos: Vec3 = [wx, mountY, wz]
-        if (isNearExisting(pos, rot, 0.52)) continue
-        const score = -(d + Math.abs(dt) * 0.4)
-        if (!best || score > best.score) {
-          best = { pos, rot, score }
+        const defaultSide: 1 | -1 = (px - cxW) * wall.nx + (pz - czW) * wall.nz >= 0 ? 1 : -1
+        const sides: Array<1 | -1> = fZone
+          ? [defaultSide, (defaultSide === 1 ? -1 : 1) as 1 | -1]
+          : [defaultSide]
+        for (const side of sides) {
+          const wx = round3(cxW + wall.nx * side * faceOff)
+          const wz = round3(czW + wall.nz * side * faceOff)
+          const rot = side === 1 ? wall.yaw : wall.yaw + Math.PI
+          const pos: Vec3 = [wx, mountY, wz]
+          if (isNearExisting(pos, rot, 0.52)) continue
+          if (!isWallSpotClearOfMep(wx, mountY, wz, cxW, czW)) continue
+          const wet = checkWetFixtureCompliance(wx, mountY, wz, spotRole, fZone?.id ?? null)
+          if (!wet.ok) continue
+          const pZone = fZone
+            ? zoneAtPoint(zones, cxW + wall.nx * side * probeOff, czW + wall.nz * side * probeOff)
+            : null
+          const inSameZone = fZone ? pZone?.id === fZone.id : true
+          if (fZone && side !== defaultSide && !inSameZone) continue
+          const zoneBonus = fZone ? (inSameZone ? 2.5 : -2.5) : 0
+          const sidePenalty = side !== defaultSide ? -0.35 : 0
+          const score = zoneBonus + sidePenalty - (d + Math.abs(dt) * 0.4)
+          if (!best || score > best.score) {
+            best = { pos, rot, score }
+          }
         }
       }
     }
-    if (best) return { position: best.pos, rotation: best.rot }
-    return { position: [round3(px), mountY, round3(pz)], rotation: fallbackRot }
+    if (best) return { position: best.pos, rotation: best.rot, snappedToWall: true }
+    return { position: [round3(px), mountY, round3(pz)], rotation: fallbackRot, snappedToWall: false }
   }
 
   // Pre-compute interior zones & NFPA 72 A.29.9.4 pilot lighting zone so both Bones switch
@@ -3271,8 +3327,20 @@ export function planNecAutoPopulate(
   if (bonesMode !== 'import-only') {
     const wiredFurnishingIds = new Set<string>()
     for (const existing of existingDevices) {
-      const meta = existing.metadata as { furnishingSourceId?: string } | undefined
-      if (typeof meta?.furnishingSourceId === 'string') wiredFurnishingIds.add(meta.furnishingSourceId)
+      const meta = existing.metadata as { furnishingSourceId?: string; fixtureStyle?: string } | undefined
+      if (typeof meta?.furnishingSourceId === 'string') {
+        wiredFurnishingIds.add(meta.furnishingSourceId)
+        const existingStyle = typeof meta.fixtureStyle === 'string' ? meta.fixtureStyle : ''
+        const isExistingOverhead =
+          (existing.deviceKind === 'luminaire' || existing.deviceKind === 'ceiling-fan') &&
+          existingStyle !== 'wall-sconce' &&
+          existingStyle !== 'exterior-sconce' &&
+          existingStyle !== 'wall-pack'
+        if (isExistingOverhead && Array.isArray(existing.position) && existing.position.length >= 3) {
+          const exZone = zoneAtPoint(zones, Number(existing.position[0]), Number(existing.position[2]))
+          if (exZone) furnishingLitZoneIds.add(exZone.id)
+        }
+      }
     }
 
     type FurnishingDemand = {
@@ -3296,7 +3364,8 @@ export function planNecAutoPopulate(
       const rawName = String(fNode.name ?? (fNode.asset as { name?: string } | undefined)?.name ?? '')
       const isNativeTvItem =
         (fNode.type === 'item' || fNode.type === 'procedural-item') &&
-        /\b(tv|television|oled|flat\s*screen|smart\s*tv)\b/i.test(rawName)
+        /\b(tv|television|oled|flat\s*screen|smart\s*tv)\b/i.test(rawName) &&
+        !/\b(stand|console|cabinet|credenza|table|tray|mount|bracket|shelf|rack)\b/i.test(rawName)
       if (!isFurnishingNode && !isCatalogSkuNode && !isNativeTvItem) continue
 
       const fPos = Array.isArray(fNode.position) && fNode.position.length >= 3 ? fNode.position : null
@@ -3309,6 +3378,9 @@ export function planNecAutoPopulate(
 
       // Resolve real-world `@kruschdev/pascal-plugin-catalog` lighting & EVSE SKUs
       const fMeta = (fNode.metadata as Record<string, unknown> | undefined) ?? undefined
+      const rawWattage = fNode.wattageW ?? fMeta?.wattageW
+      const parsedWattage = Number(rawWattage ?? 0)
+      const nodeWattageW = Number.isFinite(parsedWattage) && parsedWattage > 0 ? parsedWattage : 0
       const catalogSku = isCatalogSkuNode ? String(fNode.sku ?? '').trim() : ''
       const catalogRecipeId = isCatalogSkuNode
         ? String(fNode.customRecipeId ?? fMeta?.recipeId ?? '').toLowerCase()
@@ -3319,16 +3391,25 @@ export function planNecAutoPopulate(
 
       const isCatalogEvCharger =
         isCatalogSkuNode &&
+        !/\b(microinverter|inverter)\b/i.test(rawName) &&
         (catalogRecipeId === 'electrical-ev-charger' ||
-          /\b(ev\s*charger|evse|wall\s*connector|chargepoint|wallbox|grizzl|emporia|autel\s*maxicharger)\b/i.test(rawName) ||
+          /\b(ev\s*charger|evse|wall\s*connector|chargepoint|wallbox|grizzl|emporia|autel\s*maxicharger|blink|ford|rivian|clippercreek|enphase|juicebox)\b/i.test(
+            rawName,
+          ) ||
           /^(TSL-WC|CHG-CPH|WBX-|EMP-EV|GRZ-|LEV-EV|AUT-MX|FLO-G5|BLK-HQ|SQD-EV|SIE-VC)/i.test(catalogSku))
+
+      const isPortableLampSku =
+        /\b(floor[- ]?lamp|table[- ]?lamp|desk[- ]?lamp|task[- ]?lamp|lamp\s*shade)\b/i.test(
+          `${rawName} ${catalogRecipeId}`,
+        )
 
       const isCatalogLightingSku =
         isCatalogSkuNode &&
         !isCatalogEvCharger &&
+        !isPortableLampSku &&
         (catalogTrade === 'lighting' ||
           catalogRecipeId.startsWith('lighting-') ||
-          /\b(chandelier|pendant|recessed|sconce|flush\s*mount|ceiling\s*fan|track\s*light|under[- ]?cabinet|vanity\s*light|lantern)\b/i.test(
+          /\b(chandelier|pendant|recessed|sconce|flush\s*mount|ceiling\s*fan|track\s*light|under[- ]?cabinet|vanity\s*light|lantern|troffer|high[- ]?bay|shop[- ]?light|strip[- ]?light|wall[- ]?pack|downlight|wafer|bath[- ]?bar)\b/i.test(
             rawName,
           ))
 
@@ -3355,63 +3436,97 @@ export function planNecAutoPopulate(
       if (!role) continue
 
       const fZone = zoneAtPoint(zones, fx, fz)
+      const fCat = fZone?.category ?? ''
+      const inOutdoorZone = fCat !== '' && isOutdoorCategory(fCat)
+      const inWetZone =
+        fCat !== '' &&
+        (inOutdoorZone ||
+          isKitchen(fCat) ||
+          isBathroom(fCat) ||
+          isLaundry(fCat) ||
+          isGarage(fCat) ||
+          isBasementOrUtility(fCat))
       const roomLabel =
         (typeof fNode.roomName === 'string' && fNode.roomName.trim() && fNode.roomName.trim() !== 'Unassigned')
           ? fNode.roomName.trim()
           : (fZone?.name || 'Media')
 
       if (role === 'catalog-evse') {
-        const evSpot = snapPointToNearbyWall(fx, fz, Math.min(1.5, Math.max(1.05, fy || 1.22)), fRot, 1.8)
-        const is60A = /48a|60a|wc3|cph50/i.test(`${catalogSku} ${rawName}`)
+        const evSpot = snapPointToNearbyWall(fx, fz, Math.min(1.5, Math.max(1.05, fy || 1.22)), fRot, 1.8, {
+          fZone,
+          kind: 'evse',
+        })
+        const evLabel = `${catalogSku} ${rawName}`
+        const isPlugInEvse = /nema\s*14-50|plug/i.test(evLabel)
+        const is60A = !isPlugInEvse && /\b(48a|60a|hardwired?|wc3)\b/i.test(evLabel)
         const breakerAmps = is60A ? 60 : 50
-        const loadVa = is60A ? 11520 : 9600
-        const dupEv = planned.some(
-          (p) =>
-            p.deviceKind === 'evse' &&
-            Math.hypot(p.position[0] - evSpot.position[0], p.position[2] - evSpot.position[2]) < 1.2,
-        )
+        const loadVa = Math.round((is60A ? 48 : 40) * lineToLineVolts)
+        const isNearEvPos = (ex: number, ez: number): boolean =>
+          Math.hypot(ex - evSpot.position[0], ez - evSpot.position[2]) < 1.2 ||
+          Math.hypot(ex - fx, ez - fz) < 1.2
+        const dupEv =
+          planned.some((p) => p.deviceKind === 'evse' && isNearEvPos(p.position[0], p.position[2])) ||
+          existingDevices.some(
+            (d) =>
+              d.deviceKind === 'evse' &&
+              Array.isArray(d.position) &&
+              d.position.length >= 3 &&
+              isNearEvPos(Number(d.position[0]), Number(d.position[2])),
+          )
         if (!dupEv) {
-          addPlanned({
-            name: `${roomLabel} ${rawName || catalogSku || 'EV Charger'} (240V ${breakerAmps}A)`,
+          const evDedicated = peekDedicatedGroupName('EV Charging (NEC 625)')
+          const addedEv = addPlanned({
+            name: `${roomLabel} ${rawName || catalogSku || 'EV Charger'} (${lineToLineVolts}V ${breakerAmps}A)`,
             position: evSpot.position,
             rotation: evSpot.rotation,
             deviceKind: 'evse',
-            circuitGroup: 'EV Charging (NEC 625)',
+            circuitGroup: evDedicated.name,
             necRef: `NEC 625.41 / Real-World EVSE SKU (${catalogSku || 'EVSE'})`,
-            requiresGfci: !is60A,
+            requiresGfci: isPlugInEvse || !is60A,
             requiresAfci: false,
             breakerAmps,
             poles: 2,
             loadVa,
             continuous: true,
-            boxType: 'two-gang-standard',
-            wireGauge: '6',
+            boxType: '4-11-16-2.125',
+            wireGauge: is60A ? '4' : '6',
             furnishingSourceId: fNode.id,
           })
+          if (addedEv) {
+            dedicatedGroupCounts.set('EV Charging (NEC 625)', evDedicated.count)
+          }
         }
         continue
       }
 
       if (role === 'hardwired-luminaire') {
-        if (fZone) furnishingLitZoneIds.add(fZone.id)
         if (!includeLighting) continue
         // Resolve style & load from either furnishing electricalDemand or real-world lighting SKU metadata
         let resolvedStyle = demand?.fixtureStyle ?? ''
-        let resolvedLoadVa = demand?.loadVa ?? Number(fNode.wattageW ?? 0)
+        let resolvedLoadVa = demand?.loadVa ?? nodeWattageW
         let resolvedDeviceKind: PlannedDeviceSpec['deviceKind'] = 'luminaire'
         if (isCatalogLightingSku && !resolvedStyle) {
           const hint = `${catalogRecipeId} ${rawName}`.toLowerCase()
-          if (hint.includes('recessed') || hint.includes('wafer') || hint.includes('canless')) {
+          if (hint.includes('recessed') || hint.includes('wafer') || hint.includes('canless') || hint.includes('downlight')) {
             resolvedStyle = 'recessed-can'
             resolvedLoadVa = resolvedLoadVa || 15
           } else if (hint.includes('ceiling-fan') || hint.includes('ceiling fan')) {
             resolvedStyle = 'ceiling-fan'
             resolvedDeviceKind = 'ceiling-fan'
             resolvedLoadVa = resolvedLoadVa || 75
+          } else if (hint.includes('troffer')) {
+            resolvedStyle = 'troffer-2x4'
+            resolvedLoadVa = resolvedLoadVa || 45
+          } else if (hint.includes('high-bay') || hint.includes('high bay') || hint.includes('highbay')) {
+            resolvedStyle = 'highbay-ufo'
+            resolvedLoadVa = resolvedLoadVa || 150
+          } else if (hint.includes('wall-pack') || hint.includes('wall pack')) {
+            resolvedStyle = 'wall-pack'
+            resolvedLoadVa = resolvedLoadVa || 45
           } else if (hint.includes('exterior') || hint.includes('outdoor') || hint.includes('lantern')) {
             resolvedStyle = 'exterior-sconce'
             resolvedLoadVa = resolvedLoadVa || 40
-          } else if (hint.includes('sconce') || hint.includes('vanity')) {
+          } else if (hint.includes('sconce') || hint.includes('vanity') || hint.includes('bath-bar') || hint.includes('bath bar')) {
             resolvedStyle = 'wall-sconce'
             resolvedLoadVa = resolvedLoadVa || 60
           } else if (hint.includes('track')) {
@@ -3421,6 +3536,9 @@ export function planNecAutoPopulate(
             resolvedStyle = 'shop-strip'
             resolvedDeviceKind = 'under-cabinet-led'
             resolvedLoadVa = resolvedLoadVa || 25
+          } else if (hint.includes('shop-light') || hint.includes('shop light') || hint.includes('strip-light') || hint.includes('strip light')) {
+            resolvedStyle = 'shop-strip'
+            resolvedLoadVa = resolvedLoadVa || 45
           } else if (hint.includes('chandelier')) {
             resolvedStyle = 'chandelier'
             resolvedLoadVa = resolvedLoadVa || 120
@@ -3436,12 +3554,29 @@ export function planNecAutoPopulate(
         resolvedLoadVa = Math.max(15, Math.round(resolvedLoadVa || 45))
 
         const lumY = round3(Math.min(ceilingLightY, Math.max(1.6, fy || ceilingLightY)))
-        const isWallSconce = resolvedStyle === 'wall-sconce' || resolvedStyle === 'exterior-sconce'
+        const isWallSconce =
+          resolvedStyle === 'wall-sconce' ||
+          resolvedStyle === 'exterior-sconce' ||
+          resolvedStyle === 'wall-pack'
         const isUnderCab = resolvedDeviceKind === 'under-cabinet-led'
+        if (
+          fZone &&
+          (resolvedDeviceKind === 'luminaire' || resolvedDeviceKind === 'ceiling-fan') &&
+          !isWallSconce &&
+          resolvedStyle !== 'exterior-sconce'
+        ) {
+          furnishingLitZoneIds.add(fZone.id)
+        }
         const lumSpot = isWallSconce
-          ? snapPointToNearbyWall(fx, fz, Math.min(2.1, Math.max(1.5, fy || 1.75)), fRot, 1.0)
+          ? snapPointToNearbyWall(fx, fz, Math.min(2.1, Math.max(1.5, fy || 1.75)), fRot, 1.0, {
+              fZone,
+              kind: resolvedDeviceKind,
+            })
           : isUnderCab
-            ? snapPointToNearbyWall(fx, fz, Math.min(1.55, Math.max(1.15, fy || 1.35)), fRot, 1.0)
+            ? snapPointToNearbyWall(fx, fz, Math.min(1.55, Math.max(1.15, fy || 1.35)), fRot, 1.0, {
+                fZone,
+                kind: resolvedDeviceKind,
+              })
             : { position: [round3(fx), lumY, round3(fz)] as Vec3, rotation: fRot }
         const skuSuffix = catalogSku ? ` [${catalogSku}]` : ''
         addPlanned({
@@ -3461,74 +3596,123 @@ export function planNecAutoPopulate(
           wireGauge: occupancy === 'commercial' ? '12' : '14',
           furnishingSourceId: fNode.id,
           fixtureStyle: resolvedStyle,
-          ...(resolvedStyle === 'exterior-sconce' ? { isExterior: true } : {}),
+          ...(resolvedStyle === 'exterior-sconce' || resolvedStyle === 'wall-pack' ? { isExterior: true } : {}),
         })
         continue
       }
 
       if (role === 'ceiling-projector-outlet') {
+        const projBreakerAmps = occupancy === 'commercial' || inOutdoorZone ? 20 : 15
         addPlanned({
           name: `${roomLabel} Ceiling Projector Outlet`,
           position: [round3(fx), round3(Math.min(ceilingLightY, Math.max(2.1, fy || ceilingLightY))), round3(fz)],
           rotation: fRot,
-          deviceKind: 'duplex',
-          circuitGroup: 'Living & Media',
+          deviceKind: inOutdoorZone ? 'weatherproof-gfci' : 'duplex',
+          circuitGroup: inOutdoorZone ? 'Exterior GFCI (20A)' : 'Living & Media',
           necRef: 'NEC 210.52 / Ceiling Projector Receptacle',
-          requiresGfci: false,
-          requiresAfci: occupancy === 'residential',
-          breakerAmps: 15,
-          loadVa: Math.max(250, Math.round(demand?.loadVa ?? Number(fNode.wattageW ?? 320))),
-          boxType: '4-oct-2.125',
-          wireGauge: '14',
+          requiresGfci: inWetZone || inOutdoorZone,
+          requiresAfci: inOutdoorZone
+            ? false
+            : occupancy === 'residential' && !isBathroom(fCat) && !isGarage(fCat),
+          breakerAmps: projBreakerAmps,
+          loadVa: Math.max(250, Math.round(demand?.loadVa ?? (nodeWattageW || 320))),
+          boxType: occupancy === 'commercial' ? '4-sq-2.125' : '4-oct-2.125',
+          wireGauge: projBreakerAmps >= 20 ? '12' : '14',
           furnishingSourceId: fNode.id,
+          ...(inOutdoorZone ? { isExterior: true } : {}),
         })
         continue
       }
 
-      // TV Recessed Media Outlet, Workstation Duplex, or AV Media Outlet
+      // TV Recessed Media Outlet, Workstation Duplex/Floor-Box, or AV Media Outlet
       const isRecessedTv = role === 'tv-media-outlet' && (demand?.recessed === true || itemKind === 'tv-oled-wall' || fy >= 0.85)
       const targetMountY = isRecessedTv
         ? round3(Math.max(1.05, Math.min(1.55, demand?.mountHeightM ?? (fy + 0.18))))
         : 0.42
-      const snapped = snapPointToNearbyWall(fx, fz, targetMountY, fRot, 1.8)
-      const loadVa = Math.max(180, Math.round(demand?.loadVa ?? Number(fNode.wattageW ?? 180)))
-      const breakerAmps = demand?.breakerAmps === 20 || loadVa >= 450 ? 20 : 15
+      const snapped = snapPointToNearbyWall(fx, fz, targetMountY, fRot, 1.8, {
+        fZone,
+        avoidWindows: isRecessedTv || targetMountY >= 0.9,
+        kind: 'duplex',
+      })
+      const useFloorBox = !snapped.snappedToWall && role === 'workstation-outlet' && !inOutdoorZone
+      const resolvedPos: Vec3 = useFloorBox ? [round3(fx), 0, round3(fz)] : snapped.position
+      const resolvedRot = useFloorBox ? fRot : snapped.rotation
+      const resolvedKind: PlannedDeviceSpec['deviceKind'] = inOutdoorZone
+        ? 'weatherproof-gfci'
+        : useFloorBox
+          ? 'floor-box'
+          : 'duplex'
+      const loadVa = Math.max(180, Math.round(demand?.loadVa ?? (nodeWattageW || 180)))
+      const defaultAmps = occupancy === 'commercial' ? 20 : 15
+      const breakerAmps = demand?.breakerAmps === 20 || loadVa >= 450 || inOutdoorZone ? 20 : defaultAmps
       const devName =
         role === 'tv-media-outlet'
           ? isRecessedTv
             ? `${roomLabel} TV Recessed Media Outlet`
             : `${roomLabel} TV Media Outlet`
           : role === 'workstation-outlet'
-            ? `${roomLabel} Workstation Duplex Outlet`
+            ? useFloorBox
+              ? `${roomLabel} Workstation Floor Box`
+              : `${roomLabel} Workstation Duplex Outlet`
             : `${roomLabel} AV Media Outlet`
 
-      // Avoid duplicating if a receptacle already sits at the exact same spot
-      const dupRecept = planned.some(
-        (p) =>
-          (p.deviceKind === 'duplex' || p.deviceKind === 'afci' || p.deviceKind === 'gfci') &&
-          Math.hypot(p.position[0] - snapped.position[0], p.position[2] - snapped.position[2]) < (isRecessedTv ? 0.4 : 0.75) &&
-          Math.abs(p.position[1] - snapped.position[1]) < 0.45,
-      )
+      // Avoid duplicating if a receptacle already sits at the exact same spot (checking both planned & existingDevices)
+      const isReceptKind = (k: unknown): boolean =>
+        k === 'duplex' ||
+        k === 'afci' ||
+        k === 'gfci' ||
+        k === 'weatherproof-gfci' ||
+        k === 'floor-box'
+      const dupReceptDist = isRecessedTv ? 0.4 : 0.75
+      const isNearReceptPos = (ex: number, ey: number, ez: number): boolean =>
+        Math.abs(ey - resolvedPos[1]) < 0.45 &&
+        (Math.hypot(ex - resolvedPos[0], ez - resolvedPos[2]) < dupReceptDist ||
+          Math.hypot(ex - fx, ez - fz) < dupReceptDist)
+      const dupRecept =
+        planned.some(
+          (p) => isReceptKind(p.deviceKind) && isNearReceptPos(p.position[0], p.position[1], p.position[2]),
+        ) ||
+        existingDevices.some(
+          (d) =>
+            isReceptKind(d.deviceKind) &&
+            Array.isArray(d.position) &&
+            d.position.length >= 3 &&
+            isNearReceptPos(Number(d.position[0]), Number(d.position[1]), Number(d.position[2])),
+        )
       if (!dupRecept) {
         addPlanned({
           name: devName,
-          position: snapped.position,
-          rotation: snapped.rotation,
-          deviceKind: 'duplex',
-          circuitGroup: role === 'workstation-outlet' ? 'Office & Workstations' : 'Living & Media',
+          position: resolvedPos,
+          rotation: resolvedRot,
+          deviceKind: resolvedKind,
+          circuitGroup: inOutdoorZone
+            ? 'Exterior GFCI (20A)'
+            : role === 'workstation-outlet'
+              ? 'Office & Workstations'
+              : 'Living & Media',
           necRef:
             role === 'tv-media-outlet'
               ? 'NEC 210.52(A) / Behind-TV Media Outlet'
               : role === 'workstation-outlet'
-                ? 'NEC 210.52(A) / Workstation Receptacle'
+                ? useFloorBox
+                  ? 'NEC 210.52(A)(3) / Workstation Floor Receptacle'
+                  : 'NEC 210.52(A) / Workstation Receptacle'
                 : 'NEC 210.52(A) / AV Equipment Receptacle',
-          requiresGfci: false,
-          requiresAfci: occupancy === 'residential',
+          requiresGfci: inWetZone || inOutdoorZone,
+          requiresAfci: inOutdoorZone
+            ? false
+            : occupancy === 'residential' && !isBathroom(fCat) && !isGarage(fCat),
           breakerAmps,
           loadVa,
-          boxType: isRecessedTv ? 'single-gang-deep' : 'single-gang-standard',
+          boxType:
+            occupancy === 'commercial' || useFloorBox
+              ? '4-sq-2.125'
+              : isRecessedTv
+                ? 'single-gang-deep'
+                : 'single-gang-standard',
           wireGauge: breakerAmps >= 20 ? '12' : '14',
           furnishingSourceId: fNode.id,
+          ...(inOutdoorZone ? { isExterior: true } : {}),
         })
       }
     }
@@ -4176,7 +4360,17 @@ export function planNecAutoPopulate(
             const dmz = w.start[1] + w.dz * midT
             const zp = zoneAtPoint(zones, dmx + w.nx * probeOff, dmz + w.nz * probeOff)
             const zn = zoneAtPoint(zones, dmx - w.nx * probeOff, dmz - w.nz * probeOff)
-            if (zp?.id === z.id || zn?.id === z.id) zoneDoorCount += 1
+            if (zp?.id === z.id || zn?.id === z.id) {
+              const otherZone = zp?.id === z.id ? zn : zp
+              const doorName = typeof op.node.name === 'string' ? op.node.name : ''
+              const isReachInClosetDoor =
+                !CLOSET_PATTERN.test(cat) &&
+                ((otherZone !== null && CLOSET_PATTERN.test(otherZone.category)) ||
+                  CLOSET_PATTERN.test(doorName))
+              if (!isReachInClosetDoor) {
+                zoneDoorCount += 1
+              }
+            }
           }
         }
         const wantsThreeWay = cat === 'hallway' || zoneDoorCount >= 2 || z.areaM2 >= 22
@@ -4197,12 +4391,13 @@ export function planNecAutoPopulate(
             avoidWindows: true,
             avoidPosition: switchSpot1.position,
             minDistFromAvoidM: 1.6,
+            avoidDoorId: switchSpot1.doorId,
           })
           const distBetween = Math.hypot(
             cand2.position[0] - switchSpot1.position[0],
             cand2.position[2] - switchSpot1.position[2],
           )
-          if (distBetween >= 1.5) {
+          if (distBetween >= 1.6) {
             switchSpot2 = cand2
           }
         }
@@ -4868,7 +5063,7 @@ export function planNecAutoPopulate(
 
     const hrRoute = (() => {
       if (!includeWiring || ordered.length === 0) return null
-      const hrObs = obstaclesForTarget([ordered[0]!.mepSourceNodeId])
+      const hrObs = obstaclesForTarget([ordered[0]!.mepSourceNodeId, ordered[0]!.furnishingSourceId])
       const hrOpts = {
         preferredChaseY: circuitChaseY,
         clearanceM: 0.05,
@@ -4897,7 +5092,12 @@ export function planNecAutoPopulate(
           routeElectricalRun(
             fromDev.position,
             toDev.position,
-            obstaclesForTarget([fromDev.mepSourceNodeId, toDev.mepSourceNodeId]),
+            obstaclesForTarget([
+              fromDev.mepSourceNodeId,
+              fromDev.furnishingSourceId,
+              toDev.mepSourceNodeId,
+              toDev.furnishingSourceId,
+            ]),
             {
               preferredChaseY: circuitChaseY,
               clearanceM: 0.05,
@@ -5417,16 +5617,16 @@ export function findNextWallPlacement(
       }
       return minD
     }
-    const minCeilingFixtureSpacing = kind === 'ceiling-fan' ? 0.95 : 0.52
     const requiredWallClearance = kind === 'ceiling-fan' ? 1.15 : 0.5
     const isCeilingCrowded = (pos: Vec3): boolean => {
       if (isOccupied(pos, 0)) return true
-      if (kind !== 'ceiling-fan') return false
       for (const d of existingDevices) {
         if (!Array.isArray(d.position) || d.position.length < 3) continue
         const ey = Number(d.position[1])
         if (Math.abs(ey - pos[1]) > 0.65) continue
-        if (Math.hypot(Number(d.position[0]) - pos[0], Number(d.position[2]) - pos[2]) < minCeilingFixtureSpacing) {
+        const reqSpacing =
+          kind === 'ceiling-fan' || d.deviceKind === 'ceiling-fan' ? 0.95 : 0.52
+        if (Math.hypot(Number(d.position[0]) - pos[0], Number(d.position[2]) - pos[2]) < reqSpacing) {
           return true
         }
       }

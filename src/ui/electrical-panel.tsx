@@ -404,6 +404,12 @@ export default function ElectricalRailPanel() {
           if (typeof endMeta?.mepSourceNodeId === 'string' && endMeta.mepSourceNodeId.length > 0) {
             selfMepIds.add(endMeta.mepSourceNodeId)
           }
+          if (
+            typeof endMeta?.furnishingSourceId === 'string' &&
+            endMeta.furnishingSourceId.length > 0
+          ) {
+            selfMepIds.add(endMeta.furnishingSourceId)
+          }
         }
         const runObstacles =
           selfMepIds.size > 0

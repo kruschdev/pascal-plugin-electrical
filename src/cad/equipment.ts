@@ -722,7 +722,7 @@ export function buildDeviceCad(opts: DeviceCadOptions): Group {
         ? buildRecessedCan6InCad(mats)
         : style === 'shop-strip'
           ? buildShopStrip4FtCad(mats)
-          : style === 'wall-pack' || style === 'exterior-sconce'
+          : style === 'wall-pack' || style === 'exterior-sconce' || style === 'wall-sconce'
             ? buildExteriorWallPackCad(mats)
             : style === 'highbay-ufo'
               ? buildHighBayUfoCad(mats)

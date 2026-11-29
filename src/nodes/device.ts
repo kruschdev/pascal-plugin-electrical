@@ -329,6 +329,10 @@ export function buildElectricalDeviceFloorplan(
       { kind: 'circle', cx: x, cy: zPos, r: 0.08, fill: '#f3e8ff', stroke, strokeWidth: 0.02 },
       rotLine(0, 0, 0.14, -0.14, stroke, 0.02),
     )
+    if (node.deviceKind === 'switch-3way') {
+      // Distinctive perpendicular 3-way tick mark across the switch throw arm
+      children.push(rotLine(0.055, -0.125, 0.125, -0.055, stroke, 0.018))
+    }
   } else {
     // Standard NEC duplex / GFCI / AFCI / dedicated receptacle symbol (circle + rotated twin bars)
     children.push(
@@ -343,6 +347,24 @@ export function buildElectricalDeviceFloorplan(
   }
 
   return { kind: 'group', children }
+}
+
+function canonicalLuminaireGeometryStyle(deviceKind: string, rawStyle: unknown): string {
+  if (deviceKind !== 'luminaire' || typeof rawStyle !== 'string') return ''
+  switch (rawStyle) {
+    case 'recessed-can':
+    case 'shop-strip':
+    case 'highbay-ufo':
+    case 'troffer-2x4':
+    case 'ceiling-fan':
+      return rawStyle
+    case 'wall-pack':
+    case 'exterior-sconce':
+    case 'wall-sconce':
+      return 'wall-pack'
+    default:
+      return ''
+  }
 }
 
 export const electricalDeviceRenderDefinition: NodeDefinition<typeof ElectricalDeviceNode> = {
@@ -390,7 +412,10 @@ export const electricalDeviceRenderDefinition: NodeDefinition<typeof ElectricalD
       n.boxType,
       n.occupancy,
       n.breakerAmps,
-      (n.metadata as { fixtureStyle?: string } | undefined)?.fixtureStyle ?? '',
+      canonicalLuminaireGeometryStyle(
+        n.deviceKind,
+        (n.metadata as { fixtureStyle?: string } | undefined)?.fixtureStyle,
+      ),
     ]),
   ports: getElectricalDevicePorts,
   floorplan: buildElectricalDeviceFloorplan,
