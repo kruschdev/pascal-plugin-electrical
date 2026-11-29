@@ -180,7 +180,8 @@ export const CIRCUIT_COLOR_PALETTE: ReadonlyArray<{ hex: string; num: number; la
 ]
 
 export function circuitRunColor(circuitNumber: number): { hex: string; num: number; label: string } {
-  const idx = Math.max(0, Math.floor(circuitNumber) - 1) % CIRCUIT_COLOR_PALETTE.length
+  const safeIdx = Number.isFinite(circuitNumber) ? Math.max(0, Math.floor(circuitNumber) - 1) : 0
+  const idx = safeIdx % CIRCUIT_COLOR_PALETTE.length
   return CIRCUIT_COLOR_PALETTE[idx]!
 }
 

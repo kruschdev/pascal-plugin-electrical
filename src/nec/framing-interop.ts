@@ -187,19 +187,16 @@ export function extractBonesFramingContext(
       belongsToLevel(nodes, n, levelId),
   )
   if (panelSvc) {
-    const pos =
-      Array.isArray(panelSvc.position) && panelSvc.position.length >= 3
-        ? ([Number(panelSvc.position[0]), Number(panelSvc.position[1]), Number(panelSvc.position[2])] as const)
-        : undefined
-    const hasExplicitPos = Boolean(
-      pos && (Math.abs(pos[0]) > 1e-4 || Math.abs(pos[1]) > 1e-4 || Math.abs(pos[2]) > 1e-4),
-    )
+    const pos = readOptionalVec3(panelSvc.position)
     servicePanel = {
       nodeId: panelSvc.id,
       wallId: typeof panelSvc.wallId === 'string' ? panelSvc.wallId : undefined,
-      wallT: typeof panelSvc.wallT === 'number' ? panelSvc.wallT : undefined,
-      heightAff: typeof panelSvc.heightAff === 'number' ? panelSvc.heightAff : undefined,
-      position: hasExplicitPos ? pos : undefined,
+      wallT: typeof panelSvc.wallT === 'number' && Number.isFinite(panelSvc.wallT) ? panelSvc.wallT : undefined,
+      heightAff:
+        typeof panelSvc.heightAff === 'number' && Number.isFinite(panelSvc.heightAff)
+          ? panelSvc.heightAff
+          : undefined,
+      position: isNonZeroVec3(pos) ? pos : undefined,
     }
   }
 
@@ -249,7 +246,7 @@ function readOptionalVec3(raw: unknown): readonly [number, number, number] | und
 }
 
 function isNonZeroVec3(pos: readonly [number, number, number] | undefined): boolean {
-  return Boolean(pos && (Math.abs(pos[0]) > 1e-4 || Math.abs(pos[1]) > 1e-4 || Math.abs(pos[2]) > 1e-4))
+  return Boolean(pos && (Math.abs(pos[0]) > EPS || Math.abs(pos[1]) > EPS || Math.abs(pos[2]) > EPS))
 }
 
 function parseBonesFaceSideHint(deviceId: string): 1 | -1 | null {

@@ -40,11 +40,15 @@ export type NecRuleId =
   | 'nec-358-26-raceway-bends'
   | 'nec-334-12-nmb-policy'
 
+type NecRule<T extends DeclarativeRule> = T & { readonly id: NecRuleId }
+
+export type NecDeclarativeRule = NecRule<DeclarativeRule>
+
 function roundThreshold(v: number): number {
   return Math.round(v * 10000) / 10000
 }
 
-const RULE_110_26A_WORKING_SPACE: WorkingSpaceRule = {
+const RULE_110_26A_WORKING_SPACE: NecRule<WorkingSpaceRule> = {
   id: 'nec-110-26a-working-space',
   trade: 'electrical',
   codeRef: 'NEC 110.26(A)',
@@ -62,7 +66,7 @@ const RULE_110_26A_WORKING_SPACE: WorkingSpaceRule = {
   },
 }
 
-const RULE_110_26E_DEDICATED_SPACE: WorkingSpaceRule = {
+const RULE_110_26E_DEDICATED_SPACE: NecRule<WorkingSpaceRule> = {
   id: 'nec-110-26e-dedicated-space',
   trade: 'electrical',
   codeRef: 'NEC 110.26(E)',
@@ -81,7 +85,7 @@ const RULE_110_26E_DEDICATED_SPACE: WorkingSpaceRule = {
   },
 }
 
-const RULE_240_24A_HANDLE_HEIGHT: ElevationBandRule = {
+const RULE_240_24A_HANDLE_HEIGHT: NecRule<ElevationBandRule> = {
   id: 'nec-240-24a-handle-height',
   trade: 'electrical',
   codeRef: 'NEC 240.24(A)',
@@ -97,7 +101,7 @@ const RULE_240_24A_HANDLE_HEIGHT: ElevationBandRule = {
   },
 }
 
-const RULE_240_24DE_PROHIBITED_PANEL_ZONE: ProhibitedZoneRule = {
+const RULE_240_24DE_PROHIBITED_PANEL_ZONE: NecRule<ProhibitedZoneRule> = {
   id: 'nec-240-24de-prohibited-panel-zone',
   trade: 'electrical',
   codeRef: 'NEC 240.24(D)/(E) & 312.2',
@@ -114,7 +118,7 @@ const RULE_240_24DE_PROHIBITED_PANEL_ZONE: ProhibitedZoneRule = {
   },
 }
 
-const RULE_406_9C_TUB_RECEPTACLE: FixtureKeepoutRule = {
+const RULE_406_9C_TUB_RECEPTACLE: NecRule<FixtureKeepoutRule> = {
   id: 'nec-406-9c-tub-receptacle',
   trade: 'electrical',
   codeRef: 'NEC 406.9(C)',
@@ -133,7 +137,7 @@ const RULE_406_9C_TUB_RECEPTACLE: FixtureKeepoutRule = {
   },
 }
 
-const RULE_404_4C_TUB_SWITCH: FixtureKeepoutRule = {
+const RULE_404_4C_TUB_SWITCH: NecRule<FixtureKeepoutRule> = {
   id: 'nec-404-4c-tub-switch',
   trade: 'electrical',
   codeRef: 'NEC 404.4(C)',
@@ -151,7 +155,7 @@ const RULE_404_4C_TUB_SWITCH: FixtureKeepoutRule = {
   },
 }
 
-const RULE_410_10D_TUB_LUMINAIRE: FixtureKeepoutRule = {
+const RULE_410_10D_TUB_LUMINAIRE: NecRule<FixtureKeepoutRule> = {
   id: 'nec-410-10d-tub-luminaire',
   trade: 'electrical',
   codeRef: 'NEC 410.10(D)',
@@ -170,7 +174,7 @@ const RULE_410_10D_TUB_LUMINAIRE: FixtureKeepoutRule = {
   },
 }
 
-const RULE_210_52C_STOVE_RECEPTACLE: FixtureKeepoutRule = {
+const RULE_210_52C_STOVE_RECEPTACLE: NecRule<FixtureKeepoutRule> = {
   id: 'nec-210-52c-stove-receptacle',
   trade: 'electrical',
   codeRef: 'NEC 210.52(C) / 110.11',
@@ -189,7 +193,7 @@ const RULE_210_52C_STOVE_RECEPTACLE: FixtureKeepoutRule = {
   },
 }
 
-const RULE_406_5E_SINK_RECEPTACLE: FixtureKeepoutRule = {
+const RULE_406_5E_SINK_RECEPTACLE: NecRule<FixtureKeepoutRule> = {
   id: 'nec-406-5e-sink-receptacle',
   trade: 'electrical',
   codeRef: 'NEC 406.5(E)',
@@ -208,7 +212,7 @@ const RULE_406_5E_SINK_RECEPTACLE: FixtureKeepoutRule = {
   },
 }
 
-const RULE_410_16C_CLOSET_LUMINAIRE: ElevationBandRule = {
+const RULE_410_16C_CLOSET_LUMINAIRE: NecRule<ElevationBandRule> = {
   id: 'nec-410-16c-closet-luminaire',
   trade: 'electrical',
   codeRef: 'NEC 410.16(C)',
@@ -223,7 +227,7 @@ const RULE_410_16C_CLOSET_LUMINAIRE: ElevationBandRule = {
   },
 }
 
-const RULE_210_52A2_OPENING_KEEPOUT: OpeningKeepoutRule = {
+const RULE_210_52A2_OPENING_KEEPOUT: NecRule<OpeningKeepoutRule> = {
   id: 'nec-210-52a2-opening-keepout',
   trade: 'electrical',
   codeRef: 'NEC 210.52(A)(2)(1)',
@@ -241,7 +245,7 @@ const RULE_210_52A2_OPENING_KEEPOUT: OpeningKeepoutRule = {
   },
 }
 
-const RULE_358_26_RACEWAY_BENDS: RoutingConstraintRule = {
+const RULE_358_26_RACEWAY_BENDS: NecRule<RoutingConstraintRule> = {
   id: 'nec-358-26-raceway-bends',
   trade: 'electrical',
   codeRef: 'NEC 358.26',
@@ -256,7 +260,7 @@ const RULE_358_26_RACEWAY_BENDS: RoutingConstraintRule = {
   },
 }
 
-const RULE_334_12_NMB_POLICY: MaterialPolicyRule = {
+const RULE_334_12_NMB_POLICY: NecRule<MaterialPolicyRule> = {
   id: 'nec-334-12-nmb-policy',
   trade: 'electrical',
   codeRef: 'NEC 334.12 / 300.22(C)',
@@ -278,7 +282,7 @@ const RULE_334_12_NMB_POLICY: MaterialPolicyRule = {
  * Authoritative single-source NEC declarative rule table (`INV-MEP-08`).
  * Consumed by both placement/routing generators and post-hoc compliance auditors.
  */
-export const NEC_DECLARATIVE_RULES: readonly DeclarativeRule[] = Object.freeze([
+export const NEC_DECLARATIVE_RULES: readonly NecDeclarativeRule[] = Object.freeze([
   RULE_110_26A_WORKING_SPACE,
   RULE_110_26E_DEDICATED_SPACE,
   RULE_240_24A_HANDLE_HEIGHT,
@@ -294,26 +298,26 @@ export const NEC_DECLARATIVE_RULES: readonly DeclarativeRule[] = Object.freeze([
   RULE_334_12_NMB_POLICY,
 ])
 
-const NEC_RULE_BY_ID: ReadonlyMap<string, DeclarativeRule> = new Map(
+const NEC_RULE_BY_ID: ReadonlyMap<string, NecDeclarativeRule> = new Map(
   NEC_DECLARATIVE_RULES.map((rule) => [rule.id, rule]),
 )
 
 /**
  * Look up a canonical NEC declarative rule by ID, optionally narrowing its `kind`.
  */
-export function getNecRuleById(id: string): DeclarativeRule | undefined
+export function getNecRuleById(id: NecRuleId | (string & {})): NecDeclarativeRule | undefined
 export function getNecRuleById<K extends DeclarativeRuleKind>(
-  id: string,
+  id: NecRuleId | (string & {}),
   kind: K,
-): DeclarativeRuleByKind<K> | undefined
+): NecRule<DeclarativeRuleByKind<K>> | undefined
 export function getNecRuleById<K extends DeclarativeRuleKind>(
-  id: string,
+  id: NecRuleId | (string & {}),
   kind?: K,
-): DeclarativeRule | DeclarativeRuleByKind<K> | undefined {
+): NecDeclarativeRule | NecRule<DeclarativeRuleByKind<K>> | undefined {
   const rule = NEC_RULE_BY_ID.get(id)
   if (!rule) return undefined
   if (kind !== undefined && rule.kind !== kind) return undefined
-  return rule as DeclarativeRuleByKind<K>
+  return rule as NecRule<DeclarativeRuleByKind<K>>
 }
 
 /** Focused rule slices for targeted `evaluatePlacementCandidate` calls without re-scanning unrelated rules. */

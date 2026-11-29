@@ -105,7 +105,7 @@ export function buildElectricalBoxCad(
   opts: ElectricalBoxCadOptions = {},
 ): Group {
   const mats = opts.mats ?? createCadMaterialPool()
-  const spec = BOX_DIMENSIONS_IN[boxType]
+  const spec = BOX_DIMENSIONS_IN[boxType] ?? BOX_DIMENSIONS_IN['single-gang-standard']
   const group = new Group()
   group.name = `cad-box-${boxType}`
 
@@ -208,6 +208,52 @@ export function buildElectricalBoxCad(
     gndScrew.rotation.x = Math.PI / 2
     gndScrew.position.set(outerR * 0.35, -outerR * 0.35, -d + 0.005)
     group.add(gndScrew)
+
+    // Octagonal steel blank cover plate + 2 mounting screws (for junction/ceiling boxes)
+    if (opts.includeCover) {
+      const cover = new Mesh(
+        new CylinderGeometry(outerR + 0.002, outerR + 0.002, 0.0024, 8),
+        mats.stainlessSteel,
+      )
+      cover.rotation.x = Math.PI / 2
+      cover.rotation.z = Math.PI / 8
+      cover.position.set(0, 0, 0.001)
+      cover.castShadow = true
+      group.add(cover)
+
+      const screwGeo = new CylinderGeometry(0.003, 0.003, 0.003, 10)
+      for (const signX of [-1, 1]) {
+        const sc = new Mesh(screwGeo, mats.darkSteel)
+        sc.rotation.x = Math.PI / 2
+        sc.position.set(signX * (apothem - 0.007), 0, 0.0025)
+        group.add(sc)
+      }
+    }
+
+    // Optional 3/4" EMT set-screw connectors on top & side knockouts
+    if (opts.includeEmtConnectors) {
+      const koZ = -d * 0.52
+      for (const pos of [
+        { x: 0, y: apothem + 0.012, z: koZ, rotZ: 0 },
+        { x: apothem + 0.012, y: 0, z: koZ, rotZ: -Math.PI / 2 },
+      ]) {
+        const body = new Mesh(new CylinderGeometry(0.014, 0.015, 0.026, 14), mats.castAluminum)
+        body.position.set(pos.x, pos.y, pos.z)
+        body.rotation.z = pos.rotZ
+        const locknut = new Mesh(new CylinderGeometry(0.0175, 0.0175, 0.004, 6), mats.galvanizedSteel)
+        locknut.position.set(
+          pos.rotZ === 0 ? pos.x : apothem - 0.004,
+          pos.rotZ === 0 ? apothem - 0.004 : pos.y,
+          pos.z,
+        )
+        locknut.rotation.z = pos.rotZ
+        const setScrew = new Mesh(new CylinderGeometry(0.0035, 0.0035, 0.01, 8), mats.brass)
+        setScrew.rotation.x = Math.PI / 2
+        setScrew.position.set(pos.x, pos.y, pos.z + 0.014)
+        group.add(body, locknut, setScrew)
+      }
+    }
+
     return group
   }
 

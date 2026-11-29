@@ -227,6 +227,40 @@ export default function ElectricalScheduleView() {
                 </button>
               </div>
 
+              {(schedule.slotConflicts.length > 0 || schedule.overflowCircuits.length > 0) && (
+                <div
+                  style={{
+                    padding: '7px 10px',
+                    borderRadius: 6,
+                    border: '1px solid rgba(239,68,68,0.48)',
+                    background: 'rgba(239,68,68,0.12)',
+                    color: '#fca5a5',
+                    fontSize: 11,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 3,
+                  }}
+                >
+                  {schedule.slotConflicts.length > 0 && (
+                    <div>
+                      <strong>Breaker Slot Conflict ({schedule.slotConflicts.length}):</strong>{' '}
+                      Overlapping circuit assignments on space(s){' '}
+                      {schedule.slotConflicts.map((c) => `#${c.slot}`).join(', ')}.
+                    </div>
+                  )}
+                  {schedule.overflowCircuits.length > 0 && (
+                    <div>
+                      <strong>Panel Space Overflow ({schedule.overflowCircuits.length}):</strong>{' '}
+                      Circuit(s){' '}
+                      {schedule.overflowCircuits
+                        .map((o) => `CKT-${o.circuitNumber} (${o.poles}P)`)
+                        .join(', ')}{' '}
+                      exceed this {schedule.spaces}-space panelboard.
+                    </div>
+                  )}
+                </div>
+              )}
+
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11 }}>
                 <thead>
                   <tr style={{ borderBottom: '1px solid rgba(255,255,255,0.18)', textAlign: 'left' }}>

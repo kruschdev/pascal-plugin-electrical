@@ -113,6 +113,40 @@ const WIRE_ROLL_SIZES: Partial<Record<WireGauge, number>> = {
   '6': 125,
 }
 
+function normalizePanelSpaces(raw: unknown): number {
+  const n = typeof raw === 'number' && Number.isFinite(raw) ? raw : 40
+  return Math.min(84, Math.max(4, Math.ceil(n / 2) * 2))
+}
+
+function resolveVoltageSystem(raw: unknown): VoltageSystem {
+  return raw === '120/208V-3P' || raw === '277/480V-3P' ? raw : '120/240V-1P'
+}
+
+function effectivePoles(rawPoles: unknown, threePhase: boolean): 1 | 2 | 3 {
+  if (rawPoles === 3) return threePhase ? 3 : 2
+  return rawPoles === 2 ? 2 : 1
+}
+
+function defaultCuGaugeForBreakerAmps(breakerAmps: number): WireGauge {
+  if (breakerAmps <= 15) return '14'
+  if (breakerAmps <= 20) return '12'
+  if (breakerAmps <= 30) return '10'
+  if (breakerAmps <= 40) return '8'
+  if (breakerAmps <= 55) return '6'
+  if (breakerAmps <= 70) return '4'
+  if (breakerAmps <= 85) return '3'
+  if (breakerAmps <= 95) return '2'
+  if (breakerAmps <= 110) return '1'
+  if (breakerAmps <= 125) return '1/0'
+  if (breakerAmps <= 150) return '2/0'
+  if (breakerAmps <= 175) return '3/0'
+  if (breakerAmps <= 200) return '4/0'
+  if (breakerAmps <= 250) return '250kcmil'
+  if (breakerAmps <= 300) return '350kcmil'
+  if (breakerAmps <= 400) return '500kcmil'
+  return '750kcmil'
+}
+
 function phaseForRowIndex(rowIndex: number, threePhase: boolean): 'L1' | 'L2' | 'A' | 'B' | 'C' {
   if (threePhase) {
     const phases = ['A', 'B', 'C'] as const
@@ -124,16 +158,17 @@ function phaseForRowIndex(rowIndex: number, threePhase: boolean): 'L1' | 'L2' | 
 function occupiedSlotsOf(
   devices: readonly SceneNodeLike[],
   panelId?: string,
+  threePhase = true,
 ): Set<number> {
   const occupied = new Set<number>()
   for (const dev of devices) {
     if (panelId && dev.panelId !== panelId) continue
     const rawCkt =
-      typeof dev.circuitNumber === 'number' && dev.circuitNumber >= 1
+      typeof dev.circuitNumber === 'number' && Number.isFinite(dev.circuitNumber) && dev.circuitNumber >= 1
         ? Math.floor(dev.circuitNumber)
         : 0
     if (rawCkt <= 0) continue
-    const poles: 1 | 2 | 3 = dev.poles === 3 ? 3 : dev.poles === 2 ? 2 : 1
+    const poles = effectivePoles(dev.poles, threePhase)
     for (let p = 0; p < poles; p++) {
       occupied.add(rawCkt + p * 2)
     }
@@ -150,14 +185,13 @@ export function findNextFreePanelCircuit(
   existingDevices: readonly SceneNodeLike[],
   poles: 1 | 2 | 3 = 1,
 ): number {
-  const maxSpaces = Math.min(
-    84,
-    Math.max(4, Math.ceil((typeof panel?.spaces === 'number' ? panel.spaces : 40) / 2) * 2),
-  )
-  const occupied = occupiedSlotsOf(existingDevices, panel?.id)
+  const maxSpaces = normalizePanelSpaces(panel?.spaces)
+  const threePhase = isThreePhaseSystem(resolveVoltageSystem(panel?.voltageSystem))
+  const clampedPoles = effectivePoles(poles, threePhase)
+  const occupied = occupiedSlotsOf(existingDevices, panel?.id, threePhase)
   for (let ckt = 1; ckt <= maxSpaces; ckt++) {
     let fits = true
-    for (let p = 0; p < poles; p++) {
+    for (let p = 0; p < clampedPoles; p++) {
       const slot = ckt + p * 2
       if (slot > maxSpaces || occupied.has(slot)) {
         fits = false
@@ -166,7 +200,7 @@ export function findNextFreePanelCircuit(
     }
     if (fits) return ckt
   }
-  return Math.min(84, maxSpaces)
+  return maxSpaces + 1
 }
 
 export function buildPanelSchedule(
@@ -175,26 +209,22 @@ export function buildPanelSchedule(
   runs: readonly SceneNodeLike[] = [],
 ): PanelSchedule {
   const occupancy: OccupancyType = panel.occupancy === 'commercial' ? 'commercial' : 'residential'
-  const voltageSystem: VoltageSystem =
-    panel.voltageSystem === '120/208V-3P' || panel.voltageSystem === '277/480V-3P'
-      ? panel.voltageSystem
-      : '120/240V-1P'
+  const voltageSystem = resolveVoltageSystem(panel.voltageSystem)
   const threePhase = isThreePhaseSystem(voltageSystem)
   const busRatingAmps = typeof panel.busRatingAmps === 'number' ? panel.busRatingAmps : 200
   const mainBreakerAmps = typeof panel.mainBreakerAmps === 'number' ? panel.mainBreakerAmps : busRatingAmps
   const mainType = panel.mainType === 'mlo' ? 'mlo' : 'main-breaker'
-  const spaces = Math.max(4, Math.ceil((typeof panel.spaces === 'number' ? panel.spaces : 40) / 2) * 2)
+  const spaces = normalizePanelSpaces(panel.spaces)
 
   const panelDevices = devices.filter((d) => d.panelId === panel.id)
   const panelRuns = runs.filter((r) => r.panelId === panel.id)
 
   // Group explicit circuits first; assign unassigned devices (`circuitNumber <= 0`) to non-colliding slots
   const grouped = new Map<number, SceneNodeLike[]>()
-  const explicitOccupied = occupiedSlotsOf(panelDevices, panel.id)
-  let autoCursor = 1
+  const explicitOccupied = occupiedSlotsOf(panelDevices, panel.id, threePhase)
+  const maxAutoSlot = Math.max(spaces, 84) + panelDevices.length * 2
   const allocateFreeSlot = (poles: 1 | 2 | 3): number => {
-    while (autoCursor <= 200) {
-      const candidate = autoCursor++
+    for (let candidate = 1; candidate <= maxAutoSlot; candidate++) {
       let free = true
       for (let p = 0; p < poles; p++) {
         if (explicitOccupied.has(candidate + p * 2)) {
@@ -207,15 +237,15 @@ export function buildPanelSchedule(
         return candidate
       }
     }
-    return autoCursor
+    return maxAutoSlot + 1
   }
 
   for (const dev of panelDevices) {
     const rawCkt =
-      typeof dev.circuitNumber === 'number' && dev.circuitNumber >= 1
+      typeof dev.circuitNumber === 'number' && Number.isFinite(dev.circuitNumber) && dev.circuitNumber >= 1
         ? Math.floor(dev.circuitNumber)
         : 0
-    const poles: 1 | 2 | 3 = dev.poles === 3 ? 3 : dev.poles === 2 ? 2 : 1
+    const poles = effectivePoles(dev.poles, threePhase)
     const ckt = rawCkt > 0 ? rawCkt : allocateFreeSlot(poles)
     const list = grouped.get(ckt) ?? []
     list.push(dev)
@@ -232,13 +262,19 @@ export function buildPanelSchedule(
     const first = devs[0]!
     // R6-BUG-05: Aggregate across ALL devices sharing a circuit (never rely solely on devs[0])
     const maxPoleNum = Math.max(
-      ...devs.map((d) => (d.poles === 3 ? 3 : d.poles === 2 ? 2 : 1)),
+      ...devs.map((d) => effectivePoles(d.poles, threePhase)),
     )
-    const poles: 1 | 2 | 3 = maxPoleNum === 3 ? 3 : maxPoleNum === 2 ? 2 : 1
+    const poles: 1 | 2 | 3 = threePhase
+      ? (maxPoleNum === 3 ? 3 : maxPoleNum === 2 ? 2 : 1)
+      : maxPoleNum >= 2
+        ? 2
+        : 1
     const breakerAmps = Math.max(
       ...devs.map((d) => (typeof d.breakerAmps === 'number' && d.breakerAmps > 0 ? d.breakerAmps : 20)),
     )
-    const cktRuns = panelRuns.filter((r) => r.circuitNumber === ckt)
+    const cktRuns = panelRuns.filter(
+      (r) => typeof r.circuitNumber === 'number' && Math.floor(r.circuitNumber) === ckt,
+    )
     const allGauges: WireGauge[] = []
     for (const r of cktRuns) {
       if (typeof r.wireGauge === 'string') allGauges.push(clampToBranchWireGauge(r.wireGauge))
@@ -252,11 +288,7 @@ export function buildPanelSchedule(
         ? allGauges.reduce((minG, g) =>
             WIRE_GAUGE_ORDER.indexOf(g) < WIRE_GAUGE_ORDER.indexOf(minG) ? g : minG,
           )
-        : breakerAmps <= 15
-          ? '14'
-          : breakerAmps <= 20
-            ? '12'
-            : '10'
+        : defaultCuGaugeForBreakerAmps(breakerAmps)
 
     const totalVa = devs.reduce((sum, d) => sum + (typeof d.loadVa === 'number' ? d.loadVa : 180), 0)
     const continuous = devs.some((d) => d.continuous === true)
@@ -292,7 +324,24 @@ export function buildPanelSchedule(
     const maxPoleSlot = ckt + (poles - 1) * 2
     if (maxPoleSlot > spaces) {
       overflowCircuits.push({ circuitNumber: ckt, poles, deviceIds: devIds })
+      continue
     }
+
+    // Validate all pole slots atomically before inserting any poles into slotMap
+    let hasConflict = false
+    for (let p = 0; p < poles; p++) {
+      const targetSlot = ckt + p * 2
+      const existing = slotMap.get(targetSlot)
+      if (existing) {
+        hasConflict = true
+        slotConflicts.push({
+          slot: targetSlot,
+          existingDeviceIds: existing.deviceIds,
+          conflictingDeviceIds: devIds,
+        })
+      }
+    }
+    if (hasConflict) continue
 
     const entry: PanelSlotEntry = {
       circuitNumber: ckt,
@@ -306,33 +355,11 @@ export function buildPanelSchedule(
       deviceIds: devIds,
     }
 
-    const existingPrimary = slotMap.get(ckt)
-    if (existingPrimary) {
-      slotConflicts.push({
-        slot: ckt,
-        existingDeviceIds: existingPrimary.deviceIds,
-        conflictingDeviceIds: devIds,
-      })
-      continue
-    }
-
-    if (ckt <= spaces) {
-      slotMap.set(ckt, entry)
-    }
+    slotMap.set(ckt, entry)
 
     // Multi-pole breakers occupy consecutive odd or even slots (+2 per additional pole)
     for (let p = 1; p < poles; p++) {
       const contCkt = ckt + p * 2
-      if (contCkt > spaces) continue
-      const existingCont = slotMap.get(contCkt)
-      if (existingCont) {
-        slotConflicts.push({
-          slot: contCkt,
-          existingDeviceIds: existingCont.deviceIds,
-          conflictingDeviceIds: devIds,
-        })
-        continue
-      }
       slotMap.set(contCkt, {
         ...entry,
         circuitNumber: contCkt,
@@ -407,8 +434,9 @@ export function buildPanelSchedule(
   const totalLineAmps = round2(
     threePhase ? totalConnectedVa / (vLL * Math.sqrt(3)) : totalConnectedVa / vLL,
   )
+  const governingAmps = Math.max(totalLineAmps, phaseAmps.A, phaseAmps.B, phaseAmps.C ?? 0)
   const effectiveRating = mainType === 'main-breaker' ? Math.min(busRatingAmps, mainBreakerAmps) : busRatingAmps
-  const utilizationPct = effectiveRating > 0 ? round2((totalLineAmps / effectiveRating) * 100) : 0
+  const utilizationPct = effectiveRating > 0 ? round2((governingAmps / effectiveRating) * 100) : 0
 
   const phaseValues = threePhase ? [phaseVa.A, phaseVa.B, phaseVa.C ?? 0] : [phaseVa.A, phaseVa.B]
   const maxPh = Math.max(...phaseValues)
@@ -497,8 +525,10 @@ export function buildElectricalTakeoff(
       typeof run.racewayType === 'string' ? (run.racewayType as RacewayType) : 'emt'
     const tradeSize: ConduitTradeSize =
       typeof run.tradeSize === 'string' ? (run.tradeSize as ConduitTradeSize) : '3/4"'
-    const gauge: WireGauge =
-      typeof run.wireGauge === 'string' ? (run.wireGauge as WireGauge) : '12'
+    const gauge: WireGauge = clampToBranchWireGauge(
+      typeof run.wireGauge === 'string' ? run.wireGauge : undefined,
+      '12',
+    )
     const conductors = typeof run.totalConductorCount === 'number' ? Math.max(2, run.totalConductorCount) : 3
 
     // For cables (NM-B/MC) footage is cable length; for conduit (EMT/PVC/RMC) conductor footage is length * conductor count
@@ -517,6 +547,7 @@ export function buildElectricalTakeoff(
   }
 
   // R6-BUG-05: Aggregate breaker specs across ALL devices sharing (panelId, circuitNumber)
+  const panelById = new Map<string, SceneNodeLike>(panels.map((p) => [p.id, p]))
   const circuitBreakerMap = new Map<
     string,
     { poles: 1 | 2 | 3; amps: number; afci: boolean; gfci: boolean }
@@ -532,11 +563,18 @@ export function buildElectricalTakeoff(
     const prev = devicesByKind[dKey]
     devicesByKind[dKey] = { count: (prev?.count ?? 0) + 1, occupancy: occ }
 
-    const panelId = typeof dev.panelId === 'string' ? dev.panelId : 'unassigned'
-    const ckt = typeof dev.circuitNumber === 'number' ? Math.floor(dev.circuitNumber) : 0
-    if (ckt > 0) {
-      const bKey = `${panelId}:${ckt}`
-      const devPoles: 1 | 2 | 3 = dev.poles === 3 ? 3 : dev.poles === 2 ? 2 : 1
+    const explicitPanelId =
+      typeof dev.panelId === 'string' && dev.panelId.length > 0 ? dev.panelId : null
+    const panelId = explicitPanelId ?? 'unassigned'
+    const ckt =
+      typeof dev.circuitNumber === 'number' && Number.isFinite(dev.circuitNumber)
+        ? Math.floor(dev.circuitNumber)
+        : 0
+    if (ckt > 0 || explicitPanelId !== null) {
+      const bKey = ckt > 0 ? `${panelId}:${ckt}` : `${panelId}:auto:${dev.id}`
+      const hostPanel = explicitPanelId !== null ? panelById.get(explicitPanelId) : undefined
+      const hostThreePhase = hostPanel ? isThreePhaseSystem(resolveVoltageSystem(hostPanel.voltageSystem)) : true
+      const devPoles = effectivePoles(dev.poles, hostThreePhase)
       const devAmps = typeof dev.breakerAmps === 'number' && dev.breakerAmps > 0 ? dev.breakerAmps : 20
       const devAfci = dev.afciProtected === true || dev.deviceKind === 'afci'
       const devGfci =
@@ -563,6 +601,7 @@ export function buildElectricalTakeoff(
 
   const wireByGauge: ElectricalTakeoff['wireByGauge'] = {}
   let totalWireFt = 0
+  let totalCableFt = 0
   for (const [key, rawFt] of Object.entries(wireFeetByGauge)) {
     const withWaste = Math.ceil(rawFt * 1.1)
     const gaugeMatch = key.match(/#([0-9/]+(?:kcmil)?)/)
@@ -573,6 +612,9 @@ export function buildElectricalTakeoff(
       rollSizeFt,
     }
     totalWireFt += withWaste
+    if (key.startsWith('NM-B ') || key.startsWith('MC ')) {
+      totalCableFt += withWaste
+    }
   }
 
   const conduitByTypeAndSize: ElectricalTakeoff['conduitByTypeAndSize'] = {}
@@ -584,7 +626,7 @@ export function buildElectricalTakeoff(
     }
   }
 
-  const stapleBoxes = totalWireFt > 0 ? Math.ceil(totalWireFt / 4.5 / 200) : 0
+  const stapleBoxes = totalCableFt > 0 ? Math.ceil(totalCableFt / 4.5 / 200) : 0
   const wireNutBags = devices.length > 0 ? Math.ceil((devices.length * 3) / 100) : 0
 
   // ─── Line-Item BOM Pricing & Estimated Labor Rollup ──────────────────────
@@ -627,7 +669,7 @@ export function buildElectricalTakeoff(
 
   for (const p of panels) {
     const occ = p.occupancy === 'commercial' ? 'commercial' : 'residential'
-    const vs = typeof p.voltageSystem === 'string' ? p.voltageSystem : '120/240V-1P'
+    const vs = resolveVoltageSystem(p.voltageSystem)
     const bus = typeof p.busRatingAmps === 'number' ? p.busRatingAmps : 200
     const nema = typeof p.nemaRating === 'string' ? p.nemaRating : 'NEMA-1'
     const est = estimatePanelPriceUsd(occ, vs, bus, nema)

@@ -129,7 +129,7 @@ if (agentOperationsHits.length > 0) {
 
 const necHits = await checkForbidden(
   necEntry,
-  /^(three|react|react-dom|@pascal-app\/|next)(\/|$)/,
+  /^(three|react|react-dom|@pascal-app|next)(\/|$)/,
 )
 if (necHits.length > 0) {
   console.error(`./nec (${necEntry}) must remain pure framework-free TypeScript:`)

@@ -182,7 +182,7 @@ export function estimatePanelPriceUsd(
 }
 
 export function estimateTransformerPriceUsd(kvaRating: number): { usd: number; hrs: number } {
-  if (kvaRating <= 15) return { usd: 1850, hrs: 4.5 }
+  if (!Number.isFinite(kvaRating) || kvaRating <= 15) return { usd: 1850, hrs: 4.5 }
   if (kvaRating <= 30) return { usd: 2650, hrs: 5.5 }
   if (kvaRating <= 45) return { usd: 3400, hrs: 6.5 }
   if (kvaRating <= 75) return { usd: 4900, hrs: 8.0 }
@@ -209,9 +209,20 @@ export function estimateBreakerPriceUsd(spec: string): { usd: number; hrs: numbe
 }
 
 export function estimateWireUnitPricePerFtUsd(wireKey: string): { usd: number; hrsPerFt: number } {
-  const gaugeMatch = wireKey.match(/#([0-9/]+(?:kcmil)?)/)
-  const gauge = (gaugeMatch?.[1] as WireGauge | undefined) ?? '12'
-  const isAluminum = /\bAL\b/i.test(wireKey)
+  const kcmilMatch = wireKey.match(/#?\s*(\d+kcmil)\b/i)
+  const aughtMatch = wireKey.match(/#?\s*([1-4]\/0)\b/)
+  const hashGaugeMatch = wireKey.match(/#\s*(\d+)\b/)
+  const cableGaugeMatch = wireKey.match(/\b(\d+)\/\d+\b/)
+  const rawGauge =
+    kcmilMatch?.[1]?.toLowerCase() ??
+    aughtMatch?.[1] ??
+    hashGaugeMatch?.[1] ??
+    cableGaugeMatch?.[1]
+  const gauge: WireGauge =
+    rawGauge && Object.prototype.hasOwnProperty.call(THHN_PRICE_PER_FT_USD, rawGauge)
+      ? (rawGauge as WireGauge)
+      : '12'
+  const isAluminum = /\bAL(?:UM(?:INUM)?)?\b/i.test(wireKey)
   const baseCu = THHN_PRICE_PER_FT_USD[gauge] ?? 0.35
   const conductorBase = isAluminum ? round2(baseCu * 0.46) : baseCu
 
@@ -235,12 +246,12 @@ export function formatElectricalBomCsv(
     const lineTotal = round2(item.extendedMaterialUsd + item.extendedLaborUsd)
     lines.push(
       [
-        item.category,
+        sanitizeCsvCell(item.category),
         sanitizeCsvCell(item.sku),
         sanitizeCsvCell(item.description),
-        item.cadSlug ?? '',
+        sanitizeCsvCell(item.cadSlug ?? ''),
         item.quantity,
-        item.unit,
+        sanitizeCsvCell(item.unit),
         item.unitPriceUsd.toFixed(2),
         item.extendedMaterialUsd.toFixed(2),
         item.extendedLaborHours.toFixed(2),

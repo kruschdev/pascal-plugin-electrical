@@ -524,6 +524,11 @@ export function clampToBoxFillGauge(gauge: string | undefined): BoxFillGauge {
   return '12'
 }
 
+/** Format a wire gauge cleanly (`#12 AWG` vs `300kcmil` without `#` or `AWG`). */
+export function formatWireGauge(gauge: string): string {
+  return gauge.includes('kcmil') ? gauge : `#${gauge} AWG`
+}
+
 /**
  * RFC-4180 CSV cell escaping with spreadsheet formula-injection neutralization
  * (prefixes leading =, +, -, @, tab, or CR triggers with a single quote).

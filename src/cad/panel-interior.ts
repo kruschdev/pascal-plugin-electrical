@@ -23,7 +23,7 @@ import {
   Vector3,
 } from 'three'
 import type { PanelSchedule, PanelSlotEntry } from '../nec/panel-schedule'
-import type { VoltageSystem, WireGauge } from '../nec/tables'
+import { formatWireGauge, type VoltageSystem, type WireGauge } from '../nec/tables'
 import {
   buildPanelNameplatePlacards,
   type CadMaterialPool,
@@ -64,7 +64,7 @@ export type WiredPanelInteriorOptions = {
   mats?: CadMaterialPool
 }
 
-const GAUGE_VISUAL_RADIUS_M: Partial<Record<WireGauge, number>> = {
+const GAUGE_VISUAL_RADIUS_M: Record<WireGauge, number> = {
   '14': 0.0023,
   '12': 0.0027,
   '10': 0.0033,
@@ -78,6 +78,13 @@ const GAUGE_VISUAL_RADIUS_M: Partial<Record<WireGauge, number>> = {
   '2/0': 0.0085,
   '3/0': 0.0092,
   '4/0': 0.0099,
+  '250kcmil': 0.0105,
+  '300kcmil': 0.0108,
+  '350kcmil': 0.0111,
+  '400kcmil': 0.0114,
+  '500kcmil': 0.0118,
+  '600kcmil': 0.0121,
+  '750kcmil': 0.0125,
 }
 
 function wireRadiusForGauge(gauge: WireGauge): number {
@@ -149,6 +156,7 @@ function buildFilletedWireTube(
       const pEnd = curr.clone().addScaledVector(vOut.normalize(), r)
       if (cursor.distanceTo(pStart) > 1e-4) {
         curve.add(new LineCurve3(cursor, pStart))
+        cursor = pStart
       }
       if (pStart.distanceTo(pEnd) > 1e-4) {
         curve.add(new QuadraticBezierCurve3(pStart, curr.clone(), pEnd))
@@ -210,12 +218,12 @@ export function buildWiredPanelInteriorCad(opts: WiredPanelInteriorOptions): Gro
   const is480V = schedule.voltageSystem === '277/480V-3P'
 
   const w = opts.width ?? (isCommercial ? 0.52 : 0.42)
-  const visibleRows = Math.max(6, Math.min(42, schedule.rows.length))
+  const visibleRows = Math.max(2, Math.min(42, schedule.rows.length))
   const defaultRowPitch = 0.0285 // ~1.12" vertical breaker pitch
   const minHeightForRows = visibleRows * defaultRowPitch + 0.34
   const baseH = opts.height ?? Math.max(isCommercial ? 1.05 : 0.86, minHeightForRows)
-  const h = visibleRows > 21 ? Math.max(baseH, minHeightForRows) : baseH
-  const maxBankH = Math.max(0.18, h - 0.32)
+  const h = Math.max(baseH, minHeightForRows)
+  const maxBankH = Math.max(0.04, h - 0.32)
   const rowPitch = Math.min(defaultRowPitch, maxBankH / visibleRows)
   const breakerBankH = visibleRows * rowPitch
   const d = opts.depth ?? 0.145
@@ -538,7 +546,7 @@ export function buildWiredPanelInteriorCad(opts: WiredPanelInteriorOptions): Gro
     if (hasAfci || hasGfci) {
       const testBtnMat = hasAfci && hasGfci ? mats.accentCyan : hasGfci ? mats.accentAmber : mats.accentBlue
       const testBtn = new Mesh(new BoxGeometry(0.012, 0.01, 0.012), testBtnMat)
-      testBtn.position.set(side * 0.068, yTopSlot, zBack + 0.064)
+      testBtn.position.set(side * Math.min(0.068, bkrWidth * 0.72 + 0.008), yTopSlot, zBack + 0.064)
       testBtn.userData = meta
       group.add(testBtn)
     }
@@ -578,7 +586,7 @@ export function buildWiredPanelInteriorCad(opts: WiredPanelInteriorOptions): Gro
             ...meta,
             kind: 'wire-hot',
             phaseLabel: rowPhase,
-            conductorLabel: `${ph.name} (#${slot.wireGauge} AWG)`,
+            conductorLabel: `${ph.name} (${formatWireGauge(slot.wireGauge)})`,
           } satisfies PanelWireMetadata
           group.add(hotWire)
         }
@@ -603,7 +611,7 @@ export function buildWiredPanelInteriorCad(opts: WiredPanelInteriorOptions): Gro
         nWire.userData = {
           ...meta,
           kind: 'wire-neutral',
-          conductorLabel: `${is480V ? 'Gray' : 'White'} Neutral (#${slot.wireGauge} AWG)`,
+          conductorLabel: `${is480V ? 'Gray' : 'White'} Neutral (${formatWireGauge(slot.wireGauge)})`,
         } satisfies PanelWireMetadata
         group.add(nWire)
       }

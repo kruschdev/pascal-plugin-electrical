@@ -61,8 +61,19 @@ function asRecord(nodes: SceneNodes): Readonly<Record<string, SceneNodeLike>> {
 }
 
 function resolveLevelId(nodes: SceneNodes, requested: string | undefined, ctx: AgentContext): string | null {
-  if (requested && nodes[requested]) return requested
-  if (ctx.activeLevelId && nodes[ctx.activeLevelId]) return ctx.activeLevelId
+  if (requested !== undefined) {
+    const requestedNode = nodes[requested]
+    if (!requestedNode || (requestedNode as { type?: string }).type !== 'level') {
+      refuse('level_not_found', `Level "${requested}" does not exist in the scene.`)
+    }
+    return requested
+  }
+  if (
+    ctx.activeLevelId &&
+    (nodes[ctx.activeLevelId] as { type?: string } | undefined)?.type === 'level'
+  ) {
+    return ctx.activeLevelId
+  }
   for (const n of Object.values(nodes)) {
     if ((n as { type?: string }).type === 'level') return (n as { id: string }).id
   }
@@ -132,6 +143,7 @@ export const electricalAgentOperations = {
       condition110_26: 2,
       solarBackfeedAmps: input.solarBackfeedAmps ?? 0,
       showClearanceZone: true,
+      coverRemoved: false,
       width: occupancy === 'commercial' ? 0.51 : 0.38,
       depth: 0.14,
       height: occupancy === 'commercial' ? 1.2 : 0.92,
@@ -167,8 +179,11 @@ export const electricalAgentOperations = {
     context: AgentContext,
   ) => {
     const parentId = resolveLevelId(nodes, input.levelId, context)
-    if (input.fedFromPanelId && !nodes[input.fedFromPanelId]) {
-      refuse('panel_not_found', `Electrical panel "${input.fedFromPanelId}" does not exist in the scene.`)
+    if (input.fedFromPanelId) {
+      const fedFromPanel = nodes[input.fedFromPanelId]
+      if (!fedFromPanel || (fedFromPanel as { type?: string }).type !== 'electrical:panel') {
+        refuse('panel_not_found', `Electrical panel "${input.fedFromPanelId}" does not exist in the scene.`)
+      }
     }
     const id = deterministicId('electx', nodes)
     const kvaRating = input.kvaRating ?? 75
@@ -236,8 +251,11 @@ export const electricalAgentOperations = {
   ) => {
     const record = asRecord(nodes)
     const parentId = resolveLevelId(nodes, input.levelId, context)
-    if (input.panelId && !nodes[input.panelId]) {
-      refuse('panel_not_found', `Electrical panel "${input.panelId}" does not exist in the scene.`)
+    if (input.panelId) {
+      const panelNode = record[input.panelId]
+      if (!panelNode || panelNode.type !== 'electrical:panel') {
+        refuse('panel_not_found', `Electrical panel "${input.panelId}" does not exist in the scene.`)
+      }
     }
     const id = deterministicId('elecdev', nodes)
     const deviceKind = input.deviceKind ?? 'duplex'
@@ -344,16 +362,17 @@ export const electricalAgentOperations = {
 
     const finalPanelId = autoConn?.panelId ?? input.panelId
     const finalCircuitNumber = autoConn?.circuitNumber ?? input.circuitNumber ?? 1
-    const finalBreakerAmps = autoConn?.breakerAmps ?? initialBreakerAmps
+    const finalBreakerAmps = input.breakerAmps ?? autoConn?.breakerAmps ?? initialBreakerAmps
     const finalWireGauge = clampToBranchWireGauge(
-      autoConn?.wireGauge ?? input.wireGauge ?? autoWireGauge,
+      input.wireGauge ?? autoConn?.wireGauge ?? autoWireGauge,
     )
     const finalBoxType = input.boxType ?? autoConn?.boxType ?? autoBoxType
     const finalConductorCount = input.conductorCount ?? autoConn?.conductorCount ?? initialConductorCount
-    const finalGfciProtected = autoConn
-      ? autoConn.gfciProtected
-      : (input.gfciProtected ?? (deviceKind === 'gfci' || deviceKind === 'weatherproof-gfci'))
-    const finalAfciProtected = autoConn ? autoConn.afciProtected : (input.afciProtected ?? defaultAfciForKind)
+    const finalGfciProtected =
+      input.gfciProtected ??
+      autoConn?.gfciProtected ??
+      (deviceKind === 'gfci' || deviceKind === 'weatherproof-gfci')
+    const finalAfciProtected = input.afciProtected ?? autoConn?.afciProtected ?? defaultAfciForKind
 
     const node = {
       object: 'node',
@@ -476,6 +495,7 @@ export const electricalAgentOperations = {
       preferredChaseY?: number
       clearanceM?: number
       wallPlacement?: 'in-wall' | 'surface'
+      routingStrategy?: 'auto' | 'wall-only'
     },
     context: AgentContext,
   ) => {
@@ -525,7 +545,7 @@ export const electricalAgentOperations = {
       racewayType,
       wireGauge: input.wireGauge,
       cavities,
-      routingStrategy: (input as { routingStrategy?: 'auto' | 'wall-only' }).routingStrategy ?? 'auto',
+      routingStrategy: input.routingStrategy ?? 'auto',
     })
 
     const voltageSystem: VoltageSystem =
@@ -563,7 +583,7 @@ export const electricalAgentOperations = {
       const vdCheck = calculateVoltageDrop({
         wireGauge: ampGauge,
         material: 'cu',
-        loadAmps: Math.max(1, loadAmps),
+        loadAmps: Math.max(0, loadAmps),
         oneWayLengthFt: route.routedLengthFt,
         voltage,
         phases,
@@ -591,7 +611,7 @@ export const electricalAgentOperations = {
 
     const vd = calculateVoltageDrop({
       wireGauge,
-      loadAmps: Math.max(1, loadAmps),
+      loadAmps: Math.max(0, loadAmps),
       oneWayLengthFt: route.routedLengthFt,
       voltage,
       phases,
@@ -609,6 +629,9 @@ export const electricalAgentOperations = {
       parentId,
       visible: true,
       metadata: {
+        runKind: 'homerun',
+        fromNodeId: panel.id,
+        avoidedObstaclesCount: route.avoidedObstacles.length,
         avoidedObstacles: route.avoidedObstacles,
         totalBendDegrees: route.totalBendDegrees,
         routingMode: route.routingMode,
@@ -633,7 +656,7 @@ export const electricalAgentOperations = {
       panelId: panel.id,
       targetDeviceId: device.id,
       circuitNumber: ckt,
-      loadAmps: Math.max(1, loadAmps),
+      loadAmps: Math.max(0, loadAmps),
       continuous: continuousLoad,
       voltage,
       phases,
@@ -712,7 +735,24 @@ export const electricalAgentOperations = {
       const s = buildPanelSchedule(p, devices, runs)
       return { ...s, csv: formatPanelScheduleCsv(s) }
     })
-    const takeoff = buildElectricalTakeoff(record, {
+    let takeoffRecord: Readonly<Record<string, SceneNodeLike>> = record
+    if (input.panelId) {
+      const scoped: Record<string, SceneNodeLike> = {}
+      for (const p of panels) scoped[p.id] = p
+      for (const d of devices) {
+        if (d.panelId === input.panelId) scoped[d.id] = d
+      }
+      for (const r of runs) {
+        if (r.panelId === input.panelId) scoped[r.id] = r
+      }
+      for (const n of all) {
+        if (n.type === 'electrical:transformer' && n.fedFromPanelId === input.panelId) {
+          scoped[n.id] = n
+        }
+      }
+      takeoffRecord = scoped
+    }
+    const takeoff = buildElectricalTakeoff(takeoffRecord, {
       laborRatePerHourUsd: input.laborRatePerHourUsd,
       materialMarkupPct: input.materialMarkupPct,
     })
@@ -756,13 +796,24 @@ export const electricalAgentOperations = {
       'electrical:busway',
     ])
     if (input.clearExisting === true) {
-      // Preserve panels that are still referenced by devices on other levels
+      // Preserve panels that are still referenced by devices, runs, or transformers on other levels
       const crossLevelPanelIds = new Set<string>()
       if (parentId !== null) {
         for (const n of Object.values(origRecord)) {
-          if (n.type !== 'electrical:device' && n.type !== 'electrical:conduit-run') continue
+          if (
+            n.type !== 'electrical:device' &&
+            n.type !== 'electrical:conduit-run' &&
+            n.type !== 'electrical:transformer'
+          ) {
+            continue
+          }
           const nLevel = resolveNodeLevelId(origRecord, n)
-          if (nLevel !== parentId && typeof n.panelId === 'string' && n.panelId.length > 0) {
+          if (nLevel === parentId) continue
+          if (n.type === 'electrical:transformer') {
+            if (typeof n.fedFromPanelId === 'string' && n.fedFromPanelId.length > 0) {
+              crossLevelPanelIds.add(n.fedFromPanelId)
+            }
+          } else if (typeof n.panelId === 'string' && n.panelId.length > 0) {
             crossLevelPanelIds.add(n.panelId)
           }
         }
@@ -800,10 +851,12 @@ export const electricalAgentOperations = {
     const creates: Array<{ node: AnyNode; parentId?: string }> = []
     const virtualMap: Record<string, AnyNode> = { ...nodes }
     const idRemap = new Map<string, string>()
+    const nextIdxByPrefix = new Map<string, number>()
 
     const nextId = (prefix: string): string => {
-      let idx = 1
+      let idx = nextIdxByPrefix.get(prefix) ?? 1
       while (virtualMap[`${prefix}_${idx}`]) idx += 1
+      nextIdxByPrefix.set(prefix, idx + 1)
       const id = `${prefix}_${idx}`
       virtualMap[id] = { id } as unknown as AnyNode
       return id

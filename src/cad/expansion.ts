@@ -153,7 +153,7 @@ export function buildSmartDimmerCad(
   const group = new Group()
   group.name = 'cad-device-dimmer-smart'
 
-  const isSteelBox = boxType.startsWith('4-')
+  const isSteelBox = boxType.startsWith('4-sq-') || boxType.startsWith('4-11-16-')
   const box = buildElectricalBoxCad(boxType, { includeMudRing: isSteelBox, mats })
   group.add(box)
   const zFace = isSteelBox ? 0.013 : 0
@@ -199,7 +199,7 @@ export function buildUsbDuplexReceptacleCad(
   const group = new Group()
   group.name = 'cad-device-usb-duplex-20a'
 
-  const isSteelBox = boxType.startsWith('4-')
+  const isSteelBox = boxType.startsWith('4-sq-') || boxType.startsWith('4-11-16-')
   const box = buildElectricalBoxCad(boxType, { includeMudRing: isSteelBox, mats })
   group.add(box)
   const zFace = isSteelBox ? 0.013 : 0

@@ -84,6 +84,12 @@ export default function ElectricalChatCard({ toolName, output, state, actions }:
         <span style={{ fontSize: 11, opacity: 0.75 }}>{state}</span>
       </div>
       {output?.text && <div style={{ opacity: 0.85 }}>{output.text}</div>}
+      {output?.error && (
+        <div style={{ color: '#f87171', fontSize: 11 }}>
+          {output.code ? `[${output.code}] ` : ''}
+          {output.error}
+        </div>
+      )}
 
       {/* electrical_generate_schedule summary */}
       {isScheduleResult && (

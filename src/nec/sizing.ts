@@ -77,8 +77,7 @@ export function getAmbientTempFactor(
 export function calculateDeratedAmpacity(input: AmpacityInput): AmpacityResult {
   const material = input.material ?? 'cu'
   const racewayType = input.racewayType ?? 'emt'
-  const insulationRating: InsulationRating =
-    input.insulationRating ?? (racewayType === 'nm-b' ? '90C' : '90C')
+  const insulationRating: InsulationRating = input.insulationRating ?? '90C'
   // NEC 334.80: NM-B uses 90°C for derating but final ampacity cannot exceed 60°C column
   const terminalRating: '60C' | '75C' =
     racewayType === 'nm-b' ? '60C' : (input.terminalRating ?? '75C')
@@ -99,21 +98,8 @@ export function calculateDeratedAmpacity(input: AmpacityInput): AmpacityResult {
   const finalAllowable = round2(Math.min(derated, terminalCap))
 
   const smallCap = SMALL_CONDUCTOR_OCPD_MAX[material][safeGauge]
-  let maxBreaker = 0
-  let smallConductorCapApplied = false
-  if (finalAllowable <= 0) {
-    maxBreaker = 0
-  } else if (smallCap !== undefined) {
-    smallConductorCapApplied = true
-    // NEC 240.4(D) hard cap
-    maxBreaker = finalAllowable >= smallCap ? smallCap : nextStandardOcpdFloor(finalAllowable)
-  } else {
-    // NEC 240.4(B) next-size-up rule for <= 800A non-small conductors
-    maxBreaker =
-      finalAllowable <= 800
-        ? nextStandardOcpd(finalAllowable)
-        : nextStandardOcpdFloor(finalAllowable)
-  }
+  const maxBreaker = maxOcpdForAllowable(material, safeGauge, finalAllowable)
+  const smallConductorCapApplied = finalAllowable > 0 && smallCap !== undefined
 
   const notes: string[] = []
   if (racewayType === 'nm-b') {
@@ -126,7 +112,7 @@ export function calculateDeratedAmpacity(input: AmpacityInput): AmpacityResult {
     notes.push(`NEC Table 310.15(C)(1): ${ccc} current-carrying conductors -> ${Math.round(bundlingFactor * 100)}% adjustment.`)
   }
   if (smallConductorCapApplied) {
-    notes.push(`NEC 240.4(D): ${input.wireGauge} AWG ${material.toUpperCase()} OCPD capped at ${smallCap}A.`)
+    notes.push(`NEC 240.4(D): ${safeGauge} AWG ${material.toUpperCase()} OCPD capped at ${smallCap}A.`)
   }
   if (derated > terminalCap) {
     notes.push(`NEC 110.14(C): ${terminalRating} terminal rating (${terminalCap}A) governs over derated ${derated}A.`)
@@ -189,17 +175,16 @@ export function recommendWireGauge(
     racewayType === 'nm-b' ? '60C' : (input.terminalRating ?? '75C')
   const ambientTempC = (input.ambientTempC ?? 30) + (input.rooftopExposed ? 33 : 0)
   const ccc = Math.max(1, input.currentCarryingCount ?? 3)
-  const required = (input.loadAmps ?? 0) * (input.continuousLoad ? 1.25 : 1)
+  const required = round2(Math.max(0, input.loadAmps ?? 0) * (input.continuousLoad ? 1.25 : 1))
   const tempFactor = getAmbientTempFactor(ambientTempC, insulationRating)
   const bundlingFactor = getBundlingAdjustmentFactor(ccc)
 
   for (const gauge of WIRE_GAUGE_ORDER) {
     const row = AMPACITY_TABLE_310_16[material][gauge]
     if (row[insulationRating] <= 0) continue
-    const allowable = round2(
-      Math.min(row[insulationRating] * tempFactor * bundlingFactor, row[terminalRating]),
-    )
-    if (allowable < required) continue
+    const derated = round2(row[insulationRating] * tempFactor * bundlingFactor)
+    const allowable = round2(Math.min(derated, row[terminalRating]))
+    if (allowable <= 0 || allowable < required) continue
     if (
       input.breakerAmps !== undefined &&
       maxOcpdForAllowable(material, gauge, allowable) < input.breakerAmps
@@ -234,21 +219,32 @@ export type ConduitFillResult = {
 }
 
 export function calculateConduitFill(input: ConduitFillInput): ConduitFillResult {
-  const totalConductorCount = input.conductors.reduce((sum, c) => sum + Math.max(0, c.count), 0)
-  const conductorAreaSqIn = round2(
-    input.conductors.reduce(
-      (sum, c) => sum + Math.max(0, c.count) * CONDUCTOR_SPECS[clampToBranchWireGauge(c.gauge)].thhnAreaSqIn,
-      0,
-    ) * 100,
-  ) / 100
+  const safeCount = (raw: number): number =>
+    Number.isFinite(raw) && raw > 0 ? Math.ceil(raw) : 0
+  const totalConductorCount = input.conductors.reduce(
+    (sum, c) => sum + safeCount(c.count),
+    0,
+  )
+  const rawConductorAreaSqIn = input.conductors.reduce(
+    (sum, c) =>
+      sum +
+      safeCount(c.count) *
+        CONDUCTOR_SPECS[clampToBranchWireGauge(c.gauge)].thhnAreaSqIn,
+    0,
+  )
 
   const nippleExceptionApplied =
-    input.lengthInches !== undefined && input.lengthInches > 0 && input.lengthInches <= 24
+    input.lengthInches !== undefined &&
+    Number.isFinite(input.lengthInches) &&
+    input.lengthInches > 0 &&
+    input.lengthInches <= 24
 
   let maxAllowedFillPct: number
-  if (nippleExceptionApplied) {
+  if (totalConductorCount === 0) {
+    maxAllowedFillPct = 0
+  } else if (nippleExceptionApplied) {
     maxAllowedFillPct = 60
-  } else if (totalConductorCount <= 1) {
+  } else if (totalConductorCount === 1) {
     maxAllowedFillPct = 53
   } else if (totalConductorCount === 2) {
     maxAllowedFillPct = 31
@@ -258,14 +254,15 @@ export function calculateConduitFill(input: ConduitFillInput): ConduitFillResult
 
   const areaTable = CONDUIT_INTERNAL_AREA_SQIN[input.conduitType]
   const conduitInternalAreaSqIn = areaTable[input.tradeSize]
-  const actualFillPct =
+  const rawFillPct =
     conduitInternalAreaSqIn > 0
-      ? round2((conductorAreaSqIn / conduitInternalAreaSqIn) * 100)
+      ? (rawConductorAreaSqIn / conduitInternalAreaSqIn) * 100
       : 0
+  const actualFillPct = round2(rawFillPct)
 
   let recommendedTradeSize: ConduitTradeSize = '4"'
   for (const size of CONDUIT_SIZE_ORDER) {
-    const fill = (conductorAreaSqIn / areaTable[size]) * 100
+    const fill = (rawConductorAreaSqIn / areaTable[size]) * 100
     if (fill <= maxAllowedFillPct) {
       recommendedTradeSize = size
       break
@@ -276,12 +273,12 @@ export function calculateConduitFill(input: ConduitFillInput): ConduitFillResult
     conduitType: input.conduitType,
     tradeSize: input.tradeSize,
     totalConductorCount,
-    conductorAreaSqIn: Number(conductorAreaSqIn.toFixed(4)),
+    conductorAreaSqIn: Number(rawConductorAreaSqIn.toFixed(4)),
     conduitInternalAreaSqIn,
     maxAllowedFillPct,
     actualFillPct,
     nippleExceptionApplied,
-    compliant: actualFillPct <= maxAllowedFillPct,
+    compliant: rawFillPct <= maxAllowedFillPct,
     recommendedTradeSize,
   }
 }
@@ -316,7 +313,8 @@ export type BoxFillResult = {
 const BOX_GAUGE_ORDER: readonly BoxFillGauge[] = ['18', '16', '14', '12', '10', '8', '6']
 
 function largestGaugeOf(gauges: readonly BoxFillGauge[]): BoxFillGauge {
-  let maxIdx = 2 // default 14 AWG
+  if (gauges.length === 0) return '14'
+  let maxIdx = 0
   for (const g of gauges) {
     const idx = BOX_GAUGE_ORDER.indexOf(g)
     if (idx > maxIdx) maxIdx = idx
@@ -360,10 +358,10 @@ export function calculateBoxFill(input: BoxFillInput): BoxFillResult {
   )
   const utilizationPct = boxVolumeCuIn > 0 ? round2((totalRequired / boxVolumeCuIn) * 100) : 0
 
-  let recommendedBoxType: BoxType = 'three-gang-standard'
   const sortedBoxes = (Object.entries(STANDARD_BOX_VOLUMES_CUIN) as [BoxType, { volumeCuIn: number }][]).sort(
     (a, b) => a[1].volumeCuIn - b[1].volumeCuIn,
   )
+  let recommendedBoxType: BoxType = sortedBoxes[sortedBoxes.length - 1]![0]
   for (const [bType, spec] of sortedBoxes) {
     if (spec.volumeCuIn >= totalRequired) {
       recommendedBoxType = bType
@@ -381,7 +379,7 @@ export function calculateBoxFill(input: BoxFillInput): BoxFillResult {
     groundVolumeCuIn: round2(groundVolume),
     totalRequiredCuIn: totalRequired,
     utilizationPct,
-    compliant: totalRequired <= boxVolumeCuIn,
+    compliant: boxVolumeCuIn > 0 && totalRequired <= boxVolumeCuIn,
     recommendedBoxType,
   }
 }
@@ -410,22 +408,27 @@ export function calculateVoltageDrop(input: VoltageDropInput): VoltageDropResult
   const material = input.material ?? 'cu'
   const maxDropPct = input.maxDropPct ?? 3.0
   const kFactor = input.phases === 3 ? Math.sqrt(3) : 2
+  const loadAmps = Number.isFinite(input.loadAmps) ? Math.max(0, input.loadAmps) : 0
+  const oneWayLengthFt = Number.isFinite(input.oneWayLengthFt) ? Math.max(0, input.oneWayLengthFt) : 0
+  const voltage = Number.isFinite(input.voltage) && input.voltage > 0 ? input.voltage : 0
 
-  const computeDropFor = (gauge: WireGauge): { volts: number; pct: number } => {
+  const computeDropFor = (gauge: WireGauge): { volts: number; pct: number; rawPct: number } => {
     const spec = CONDUCTOR_SPECS[clampToBranchWireGauge(gauge)]
     const rPerKft = material === 'cu' ? spec.ohmsPerKftCu : spec.ohmsPerKftAl
-    const volts = (kFactor * rPerKft * input.loadAmps * input.oneWayLengthFt) / 1000
-    const pct = input.voltage > 0 ? (volts / input.voltage) * 100 : 0
-    return { volts: round2(volts), pct: round2(pct) }
+    const volts = (kFactor * rPerKft * loadAmps * oneWayLengthFt) / 1000
+    const rawPct = voltage > 0 ? (volts / voltage) * 100 : 0
+    return { volts: round2(volts), pct: round2(rawPct), rawPct }
   }
 
-  const current = computeDropFor(clampToBranchWireGauge(input.wireGauge))
-  let recommendedGauge: WireGauge = '750kcmil'
-  for (const gauge of WIRE_GAUGE_ORDER) {
-    if (material === 'al' && gauge === '14') continue
-    if (computeDropFor(gauge).pct <= maxDropPct) {
-      recommendedGauge = gauge
-      break
+  const current = computeDropFor(input.wireGauge)
+  let recommendedGauge: WireGauge = voltage > 0 ? '750kcmil' : clampToBranchWireGauge(input.wireGauge)
+  if (voltage > 0) {
+    for (const gauge of WIRE_GAUGE_ORDER) {
+      if (material === 'al' && gauge === '14') continue
+      if (computeDropFor(gauge).rawPct <= maxDropPct) {
+        recommendedGauge = gauge
+        break
+      }
     }
   }
 
@@ -433,7 +436,7 @@ export function calculateVoltageDrop(input: VoltageDropInput): VoltageDropResult
     voltageDropVolts: current.volts,
     voltageDropPct: current.pct,
     maxAllowedPct: maxDropPct,
-    compliant: current.pct <= maxDropPct,
+    compliant: voltage > 0 && current.rawPct <= maxDropPct,
     recommendedGauge,
   }
 }
@@ -457,28 +460,36 @@ export function calculateTransformerSizing(
   primaryVoltage = 480,
   secondaryVoltage = 208,
 ): TransformerSizingResult {
-  const primaryFla = round2((kvaRating * 1000) / (primaryVoltage * Math.sqrt(3)))
-  const secondaryFla = round2((kvaRating * 1000) / (secondaryVoltage * Math.sqrt(3)))
+  const safeKva = Number.isFinite(kvaRating) ? Math.max(0, kvaRating) : 0
+  const safePrimaryV = Number.isFinite(primaryVoltage) && primaryVoltage > 0 ? primaryVoltage : 480
+  const safeSecondaryV =
+    Number.isFinite(secondaryVoltage) && secondaryVoltage > 0 ? secondaryVoltage : 208
+
+  const rawPrimaryFla = (safeKva * 1000) / (safePrimaryV * Math.sqrt(3))
+  const rawSecondaryFla = (safeKva * 1000) / (safeSecondaryV * Math.sqrt(3))
+  const primaryFla = round2(rawPrimaryFla)
+  const secondaryFla = round2(rawSecondaryFla)
   // NEC Table 450.3(B) <= 1000V with primary & secondary protection: 125% primary (next standard size), 125% secondary
-  const maxPrimaryOcpdAmps = nextStandardOcpd(primaryFla * 1.25)
-  const maxSecondaryOcpdAmps = nextStandardOcpd(secondaryFla * 1.25)
+  const maxPrimaryOcpdAmps = nextStandardOcpd(rawPrimaryFla * 1.25)
+  const maxSecondaryOcpdAmps = nextStandardOcpd(rawSecondaryFla * 1.25)
   const recommendedPrimaryCuGauge = recommendWireGauge({
     material: 'cu',
-    loadAmps: primaryFla,
+    loadAmps: rawPrimaryFla,
     continuousLoad: true,
     terminalRating: '75C',
   })
+  // NEC 240.21(C): transformer secondary conductors must have ampacity >= secondary OCPD rating
   const recommendedSecondaryCuGauge = recommendWireGauge({
     material: 'cu',
-    loadAmps: secondaryFla,
-    continuousLoad: true,
+    loadAmps: maxSecondaryOcpdAmps,
+    continuousLoad: false,
     terminalRating: '75C',
   })
 
   return {
-    kvaRating,
-    primaryVoltage,
-    secondaryVoltage,
+    kvaRating: safeKva,
+    primaryVoltage: safePrimaryV,
+    secondaryVoltage: safeSecondaryV,
     primaryFla,
     secondaryFla,
     maxPrimaryOcpdAmps,

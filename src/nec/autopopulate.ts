@@ -20,8 +20,10 @@
 import {
   type NearFixtureMeasurement,
   type SceneNodeLike as KernelSceneNodeLike,
+  areLevelsInSameBuilding,
   evaluatePlacementCandidate,
   extractCanonicalWallOpenings,
+  extractNodeYawRad,
   pointInPolygon2D,
 } from '@kruschdev/pascal-mep-kernel'
 import {
@@ -68,6 +70,7 @@ import {
   isPointInsideWallFootprint,
   polylineLengthM,
   resolveLevelHeightM,
+  resolveNodeLevelId,
   routeElectricalRun,
   type RoutingMode,
   type Vec3,
@@ -473,6 +476,35 @@ function largerGauge(a: WireGauge, b: WireGauge): WireGauge {
   return WIRE_GAUGE_ORDER.indexOf(safeA) >= WIRE_GAUGE_ORDER.indexOf(safeB) ? safeA : safeB
 }
 
+function minWireGaugeForBreakerAmps(amps: number): WireGauge {
+  if (amps >= 100) return '1'
+  if (amps >= 70) return '4'
+  if (amps >= 50) return '6'
+  if (amps >= 40) return '8'
+  if (amps >= 30) return '10'
+  if (amps >= 20) return '12'
+  return '14'
+}
+
+function isPanelInSameBuilding(
+  nodes: Readonly<Record<string, SceneNodeLike>>,
+  panel: SceneNodeLike,
+  targetLevelId: string | null,
+): boolean {
+  if (!targetLevelId) return true
+  const targetLevel = nodes[targetLevelId]
+  if (!targetLevel) return true
+  const panelLevelId = resolveNodeLevelId(nodes, panel)
+  if (!panelLevelId || panelLevelId === targetLevelId) return true
+  const panelLevel = nodes[panelLevelId]
+  if (!panelLevel) return true
+  return areLevelsInSameBuilding(
+    nodes as unknown as Readonly<Record<string, KernelSceneNodeLike>>,
+    panelLevel as unknown as KernelSceneNodeLike,
+    targetLevel as unknown as KernelSceneNodeLike,
+  )
+}
+
 function round3(n: number): number {
   return Math.round(n * 1000) / 1000
 }
@@ -573,7 +605,7 @@ function extractZones(nodes: Readonly<Record<string, SceneNodeLike>>, levelId: s
   const zones: ZoneInfo[] = []
   for (const n of Object.values(nodes)) {
     if (n.type !== 'zone') continue
-    if (levelId && n.parentId && n.parentId !== levelId) continue
+    if (!belongsToLevel(nodes, n, levelId)) continue
     if (!Array.isArray(n.polygon) || n.polygon.length < 3) continue
     const poly = (n.polygon as unknown[])
       .filter((p): p is [number, number] => Array.isArray(p) && typeof p[0] === 'number' && typeof p[1] === 'number')
@@ -596,7 +628,7 @@ function extractWalls(nodes: Readonly<Record<string, SceneNodeLike>>, levelId: s
 
   for (const n of all) {
     if (n.type !== 'wall') continue
-    if (levelId && n.parentId && n.parentId !== levelId) continue
+    if (!belongsToLevel(nodes, n, levelId)) continue
     if (!Array.isArray(n.start) || !Array.isArray(n.end)) continue
     const start: [number, number] = [Number(n.start[0]), Number(n.start[1])]
     const end: [number, number] = [Number(n.end[0]), Number(n.end[1])]
@@ -744,8 +776,9 @@ export function planNecAutoPopulate(
     all.find((n) => n.type === 'level')?.id ??
     null
   const allPanels = all.filter((n) => n.type === 'electrical:panel')
-  const levelPanels = allPanels.filter((n) => belongsToLevel(nodes, n, levelId))
-  const existingPanels = levelPanels.length > 0 ? levelPanels : allPanels
+  const sameBuildingPanels = allPanels.filter((n) => isPanelInSameBuilding(nodes, n, levelId))
+  const levelPanels = sameBuildingPanels.filter((n) => belongsToLevel(nodes, n, levelId))
+  const existingPanels = levelPanels.length > 0 ? levelPanels : sameBuildingPanels
   const existingDevices = all.filter(
     (n) => n.type === 'electrical:device' && belongsToLevel(nodes, n, levelId),
   )
@@ -900,8 +933,8 @@ export function planNecAutoPopulate(
   //    is already >= 45% full (>= 18 spaces or >= 55% rated load), spawn a dedicated per-level sub-panel
   //    instead of overflowing the lower panel's 40-space bus (NEC 408.54 / 408.30).
   let panelNode: SceneNodeLike | null = levelPanels[0] ?? null
-  if (!panelNode && allPanels.length > 0) {
-    const shared = allPanels[0]!
+  if (!panelNode && sameBuildingPanels.length > 0) {
+    const shared = sameBuildingPanels[0]!
     const sharedDevs = all.filter((n) => n.type === 'electrical:device' && n.panelId === shared.id)
     const occupiedSpaces = new Set<number>()
     let connectedVa = 0
@@ -1034,7 +1067,7 @@ export function planNecAutoPopulate(
         if (!Array.isArray(stair.position) || stair.position.length < 3) continue
         const sx = Number(stair.position[0])
         const sz = Number(stair.position[2])
-        const sRot = typeof stair.rotation === 'number' ? stair.rotation : 0
+        const sRot = extractNodeYawRad(stair.rotation)
         const sw = typeof stair.width === 'number' ? stair.width : 1.0
         const sLen = typeof stair.length === 'number' ? stair.length : 2.8
         const sc = Math.cos(sRot)
@@ -1589,7 +1622,13 @@ export function planNecAutoPopulate(
       resolved.deviceKind === 'gfci' ||
       resolved.deviceKind === 'afci'
     if (isRecept && !resolved.isExterior && !resolved.bonesSourceId && !resolved.mepSourceNodeId) {
-      const actualZone = zoneAtPoint(zones, resolved.position[0], resolved.position[2])
+      const actualZone =
+        zoneAtPoint(zones, resolved.position[0], resolved.position[2]) ??
+        zoneAtPoint(
+          zones,
+          resolved.position[0] + Math.sin(resolved.rotation) * 0.22,
+          resolved.position[2] + Math.cos(resolved.rotation) * 0.22,
+        )
       if (actualZone && isKitchen(actualZone.category)) {
         resolved.requiresGfci = true
         resolved.breakerAmps = 20
@@ -1620,12 +1659,18 @@ export function planNecAutoPopulate(
               ? 'Laundry GFCI (20A)'
               : isBsmt
                 ? 'Basement/Utility GFCI (20A)'
-                : 'Exterior GFCI (20A)'
+                : 'Outdoor GFCI'
           resolved.requiresGfci = true
           resolved.breakerAmps = 20
           resolved.wireGauge = '12'
           resolved.boxType = occupancy === 'commercial' ? '4-sq-2.125' : 'single-gang-deep'
-          if (protectionMode === 'gfci-receptacles') resolved.deviceKind = 'gfci'
+          if (isOut) {
+            resolved.deviceKind = 'weatherproof-gfci'
+            resolved.isExterior = true
+            resolved.requiresAfci = false
+          } else if (protectionMode === 'gfci-receptacles') {
+            resolved.deviceKind = 'gfci'
+          }
         } else {
           resolved.circuitGroup = 'General Receptacles'
           resolved.requiresGfci = false
@@ -1641,8 +1686,15 @@ export function planNecAutoPopulate(
           isBasementOrUtility(actualZone.category) ||
           isOutdoorCategory(actualZone.category))
       ) {
+        const isOut = isOutdoorCategory(actualZone.category)
         resolved.requiresGfci = true
-        if (protectionMode === 'gfci-receptacles') resolved.deviceKind = 'gfci'
+        if (isOut) {
+          resolved.deviceKind = 'weatherproof-gfci'
+          resolved.isExterior = true
+          resolved.requiresAfci = false
+        } else if (protectionMode === 'gfci-receptacles') {
+          resolved.deviceKind = 'gfci'
+        }
         if (resolved.circuitGroup === 'General Receptacles') {
           const isGar = isGarage(actualZone.category)
           const isLaun = isLaundry(actualZone.category)
@@ -1653,7 +1705,7 @@ export function planNecAutoPopulate(
               ? 'Laundry GFCI (20A)'
               : isBsmt
                 ? 'Basement/Utility GFCI (20A)'
-                : 'Exterior GFCI (20A)'
+                : 'Outdoor GFCI'
           resolved.breakerAmps = 20
           resolved.wireGauge = '12'
           resolved.boxType = occupancy === 'commercial' ? '4-sq-2.125' : 'single-gang-deep'
@@ -2452,16 +2504,6 @@ export function planNecAutoPopulate(
     }
   }
 
-  const minWireGaugeForBreakerAmps = (amps: number): WireGauge => {
-    if (amps >= 100) return '1'
-    if (amps >= 70) return '4'
-    if (amps >= 50) return '6'
-    if (amps >= 40) return '8'
-    if (amps >= 30) return '10'
-    if (amps >= 20) return '12'
-    return '14'
-  }
-
   // 1b. Cross-Trade MEP Power Demand Ingestion (`plumbing:equipment`, `plumbing:fixture`, `hvac:equipment`, `hvac-equipment`)
   // Automatically provisions dedicated/GFCI breakers & 3D power runs for any powered plumbing or HVAC node publishing `electricalDemand`.
   if (bonesMode !== 'import-only') {
@@ -2551,12 +2593,12 @@ export function planNecAutoPopulate(
       const kind = typeof mepNode.equipmentKind === 'string' ? mepNode.equipmentKind : ''
       if (PASSIVE_PLUMBING_EQUIPMENT_KINDS.has(kind)) return null
       const watts = typeof mepNode.watts === 'number' && mepNode.watts > 0 ? mepNode.watts : 4500
-      const calc240Breaker = (w: number): number => nextStdBreaker(Math.max(30, (w / 240) * 1.25))
+      const calc240Breaker = (w: number): number => nextStdBreaker(Math.max(30, (w / lineToLineVolts) * 1.25))
       switch (kind) {
         case 'water-heater-tank-electric':
-          return { required: true, voltage: 240, poles: 2, breakerAmps: calc240Breaker(watts), loadVa: watts, continuous: true, dedicatedCircuit: true, loadCategory: 'fixed', label: 'Electric Water Heater' }
+          return { required: true, voltage: lineToLineVolts, poles: 2, breakerAmps: calc240Breaker(watts), loadVa: watts, continuous: true, dedicatedCircuit: true, loadCategory: 'fixed', label: 'Electric Water Heater' }
         case 'water-heater-hpwh':
-          return { required: true, voltage: 240, poles: 2, breakerAmps: calc240Breaker(watts), loadVa: watts, continuous: true, dedicatedCircuit: true, loadCategory: 'fixed', label: 'Heat-Pump Water Heater' }
+          return { required: true, voltage: lineToLineVolts, poles: 2, breakerAmps: calc240Breaker(watts), loadVa: watts, continuous: true, dedicatedCircuit: true, loadCategory: 'fixed', label: 'Heat-Pump Water Heater' }
         case 'water-heater-tankless-gas':
           return { required: true, voltage: 120, poles: 1, breakerAmps: 15, loadVa: 300, continuous: false, dedicatedCircuit: false, gfciRequired: true, loadCategory: 'fixed', label: 'Tankless Gas WH Ignition' }
         case 'recirc-pump':
@@ -2568,7 +2610,7 @@ export function planNecAutoPopulate(
         case 'water-softener':
           return { required: true, voltage: 120, poles: 1, breakerAmps: 15, loadVa: 150, continuous: false, dedicatedCircuit: false, gfciRequired: true, loadCategory: 'fixed', label: 'Water Softener' }
         case 'pressure-tank':
-          return { required: true, voltage: 240, poles: 2, breakerAmps: 20, loadVa: 1800, continuous: false, dedicatedCircuit: true, loadCategory: 'motor', label: 'Well Booster Pump' }
+          return { required: true, voltage: lineToLineVolts, poles: 2, breakerAmps: Math.max(20, nextStdBreaker((1800 / lineToLineVolts) * 1.25)), loadVa: 1800, continuous: false, dedicatedCircuit: true, loadCategory: 'motor', label: 'Well Booster Pump' }
         case 'boiler-hydronic':
           return { required: true, voltage: 120, poles: 1, breakerAmps: 20, loadVa: 1200, continuous: true, dedicatedCircuit: true, loadCategory: 'fixed', label: 'Hydronic Boiler' }
         default:
@@ -2616,9 +2658,9 @@ export function planNecAutoPopulate(
           const loadVa = Math.round(heatStripKw * 1000 + 600)
           return {
             required: true,
-            voltage: 240,
+            voltage: lineToLineVolts,
             poles: 2,
-            breakerAmps: Math.max(30, nextStdBreaker((loadVa / 240) * 1.25)),
+            breakerAmps: Math.max(30, nextStdBreaker((loadVa / lineToLineVolts) * 1.25)),
             loadVa,
             continuous: true,
             dedicatedCircuit: true,
@@ -2629,17 +2671,19 @@ export function planNecAutoPopulate(
         case 'heat-pump-condenser': {
           const loadVa = Math.round(coolingTons * 1450)
           const use3P = isCommercial3P && coolingTons >= 4
-          const voltage = use3P ? 208 : 240
+          const voltage = lineToLineVolts
           const poles: 1 | 2 | 3 = use3P ? 3 : 2
           const breakerAmps = use3P
-            ? nextStdBreaker(Math.max(20, (loadVa / (208 * Math.sqrt(3))) * 1.45))
-            : coolingTons <= 2
-              ? 25
-              : coolingTons <= 3
-                ? 35
-                : coolingTons <= 4
-                  ? 45
-                  : 60
+            ? nextStdBreaker(Math.max(20, (loadVa / (lineToLineVolts * Math.sqrt(3))) * 1.45))
+            : lineToLineVolts === 240
+              ? coolingTons <= 2
+                ? 25
+                : coolingTons <= 3
+                  ? 35
+                  : coolingTons <= 4
+                    ? 45
+                    : 60
+              : nextStdBreaker(Math.max(20, (loadVa / lineToLineVolts) * 1.45))
           return {
             required: true,
             voltage,
@@ -2655,17 +2699,19 @@ export function planNecAutoPopulate(
         case 'ac-condenser': {
           const loadVa = Math.round(coolingTons * 1350)
           const use3P = isCommercial3P && coolingTons >= 4
-          const voltage = use3P ? 208 : 240
+          const voltage = lineToLineVolts
           const poles: 1 | 2 | 3 = use3P ? 3 : 2
           const breakerAmps = use3P
-            ? nextStdBreaker(Math.max(20, (loadVa / (208 * Math.sqrt(3))) * 1.45))
-            : coolingTons <= 2
-              ? 25
-              : coolingTons <= 3
-                ? 30
-                : coolingTons <= 4
-                  ? 40
-                  : 50
+            ? nextStdBreaker(Math.max(20, (loadVa / (lineToLineVolts * Math.sqrt(3))) * 1.45))
+            : lineToLineVolts === 240
+              ? coolingTons <= 2
+                ? 25
+                : coolingTons <= 3
+                  ? 30
+                  : coolingTons <= 4
+                    ? 40
+                    : 50
+              : nextStdBreaker(Math.max(20, (loadVa / lineToLineVolts) * 1.45))
           return {
             required: true,
             voltage,
@@ -2686,7 +2732,7 @@ export function planNecAutoPopulate(
                 ? 5
                 : 3
           const loadVa = Math.round(rtuTons * 1850)
-          const voltage = isCommercial3P ? 208 : 240
+          const voltage = lineToLineVolts
           const poles: 1 | 2 | 3 = isCommercial3P ? 3 : 2
           const breakerAmps = Math.max(
             30,
@@ -2770,10 +2816,17 @@ export function planNecAutoPopulate(
           }
         case 'mini-split-outdoor': {
           const loadVa = Math.round(Math.max(1.5, coolingTons) * 1250)
-          const breakerAmps = coolingTons <= 2 ? 20 : coolingTons <= 3 ? 30 : 40
+          const breakerAmps =
+            lineToLineVolts === 240
+              ? coolingTons <= 2
+                ? 20
+                : coolingTons <= 3
+                  ? 30
+                  : 40
+              : nextStdBreaker(Math.max(20, (loadVa / lineToLineVolts) * 1.35))
           return {
             required: true,
-            voltage: 240,
+            voltage: lineToLineVolts,
             poles: 2,
             breakerAmps,
             loadVa,
@@ -2842,7 +2895,7 @@ export function planNecAutoPopulate(
     if (!rawDemand || rawDemand.required !== true) continue
     if (!Array.isArray(mepNode.position) || mepNode.position.length < 3) continue
 
-    const mepRot = typeof mepNode.rotation === 'number' ? mepNode.rotation : 0
+    const mepRot = extractNodeYawRad(mepNode.rotation)
     const label =
       rawDemand.label || (typeof mepNode.name === 'string' && mepNode.name ? mepNode.name : mepNode.id)
     const isHvacEquip = mepNode.type === 'hvac:equipment' || mepNode.type === 'hvac-equipment'
@@ -3267,7 +3320,7 @@ export function planNecAutoPopulate(
       ? 'luminaire'
       : poles >= 2
         ? 'dedicated-240v'
-        : rawDemand.gfciRequired
+        : rawDemand.gfciRequired && protectionMode !== 'gfci-breakers'
           ? 'gfci'
           : 'duplex'
     const isMep120v15Or20 = poles === 1 && breakerAmps <= 20
@@ -3374,7 +3427,7 @@ export function planNecAutoPopulate(
       const fy = Number(fPos[1])
       const fz = Number(fPos[2])
       if (!Number.isFinite(fx) || !Number.isFinite(fy) || !Number.isFinite(fz)) continue
-      const fRot = typeof fNode.rotation === 'number' && Number.isFinite(fNode.rotation) ? fNode.rotation : 0
+      const fRot = extractNodeYawRad(fNode.rotation)
 
       // Resolve real-world `@kruschdev/pascal-plugin-catalog` lighting & EVSE SKUs
       const fMeta = (fNode.metadata as Record<string, unknown> | undefined) ?? undefined
@@ -3609,7 +3662,7 @@ export function planNecAutoPopulate(
           position: [round3(fx), round3(Math.min(ceilingLightY, Math.max(2.1, fy || ceilingLightY))), round3(fz)],
           rotation: fRot,
           deviceKind: inOutdoorZone ? 'weatherproof-gfci' : 'duplex',
-          circuitGroup: inOutdoorZone ? 'Exterior GFCI (20A)' : 'Living & Media',
+          circuitGroup: inOutdoorZone ? 'Outdoor GFCI' : 'Living & Media',
           necRef: 'NEC 210.52 / Ceiling Projector Receptacle',
           requiresGfci: inWetZone || inOutdoorZone,
           requiresAfci: inOutdoorZone
@@ -3687,7 +3740,7 @@ export function planNecAutoPopulate(
           rotation: resolvedRot,
           deviceKind: resolvedKind,
           circuitGroup: inOutdoorZone
-            ? 'Exterior GFCI (20A)'
+            ? 'Outdoor GFCI'
             : role === 'workstation-outlet'
               ? 'Office & Workstations'
               : 'Living & Media',
@@ -3927,138 +3980,214 @@ export function planNecAutoPopulate(
     const spans = getWallRoomSpans(wall, false)
     for (const [s0, s1] of spans) {
       const spanLen = s1 - s0
-      const spanMidT = (s0 + s1) / 2
-      const smx = wall.start[0] + wall.dx * spanMidT
-      const smz = wall.start[1] + wall.dz * spanMidT
+      if (spanLen <= 0.05) continue
 
       for (const sign of [1, -1] as const) {
-        const z = zoneAtPoint(zones, smx + wall.nx * sign * probeOffset, smz + wall.nz * sign * probeOffset)
-        if (!z || isOutdoorCategory(z.category)) continue
-        const cat = z.category
-        // Bathrooms, hallways, & closets don't use 6ft/12ft wall-perimeter spacing (handled per-room below)
-        if (isBathroom(cat) || isHallway(cat) || CLOSET_PATTERN.test(cat)) continue
-
-        const oppZone = zoneAtPoint(zones, smx - wall.nx * sign * probeOffset, smz - wall.nz * sign * probeOffset)
-        const isInteriorPartition = oppZone !== null && !isOutdoorCategory(oppZone.category)
-        const isOpenPlanLivingKitchen = isKitchen(cat) && isPrimaryCommonZone(cat)
-        const kit = isKitchen(cat)
-        const isCountertopWall = kit && (!isOpenPlanLivingKitchen || isInteriorPartition)
-        const gar = isGarage(cat)
-        const laun = isLaundry(cat)
-        const bsmt = isBasementOrUtility(cat)
-        const maxSpacingM = isCountertopWall ? 1.22 : 3.66 // 4 ft kitchen countertop (210.52(C)) vs 12 ft habitable (210.52(A))
-        const minWallM = isCountertopWall ? 0.45 : 0.61 // 24" (0.61m) wall rule
-        if (spanLen < minWallM) continue
-        const mountY = isCountertopWall ? 1.12 : gar ? 1.22 : 0.38
-        // For garage/laundry/basement, place at most 1 receptacle per wall span (min 1 required by NEC)
-        const count = gar || laun || bsmt ? 1 : Math.max(1, Math.ceil(spanLen / maxSpacingM))
-        const wRule = resolveWallFramingRule(bonesCtx, wall.id)
-        // Clamp stud-snap shift strictly within remaining NEC 210.52(A) 6ft/12ft or 210.52(C) 2ft/4ft slack
-        const necSlackM =
-          gar || laun || bsmt
-            ? wRule.spacingIn * 0.0254 * 0.75
-            : Math.max(0, (maxSpacingM - spanLen / count) / 2 - 0.01)
-        const rot = sign === 1 ? wall.yaw : wall.yaw + Math.PI
-        for (let i = 0; i < count; i++) {
-          const rawT = s0 + ((i + 0.5) / count) * spanLen
-          const snappedT = snapWallOffsetToStud(wall.length, rawT, {
-            spanMin: s0,
-            spanMax: s1,
-            rule: wRule,
-            maxShiftM: necSlackM,
-          }).offsetM
-          // REAL-ELC-02: Validate against tub/shower 3 ft zone, sink basin, stove, and MEP equipment/terminals/risers;
-          // shift along the same wall span if blocked, or skip if the entire span is obstructed.
-          const isSpanTCompliant = (tVal: number): { ok: boolean; wx: number; wz: number } => {
-            const hitsOpeningAtMountY = wall.openings.some(
-              (o) => isOpeningBlockingMountY(o, false, mountY) && tVal > o.tMin && tVal < o.tMax,
-            )
-            if (hitsOpeningAtMountY) return { ok: false, wx: 0, wz: 0 }
-            const cxT = wall.start[0] + wall.dx * tVal
-            const czT = wall.start[1] + wall.dz * tVal
-            const wxT = round3(cxT + wall.nx * sign * faceOff)
-            const wzT = round3(czT + wall.nz * sign * faceOff)
-            const pZoneT = zoneAtPoint(zones, cxT + wall.nx * sign * probeOffset, czT + wall.nz * sign * probeOffset)
-            if (pZoneT && pZoneT.id !== z.id) return { ok: false, wx: wxT, wz: wzT }
-            const wetOk = checkWetFixtureCompliance(wxT, mountY, wzT, 'receptacle', z.id).ok
-            const mepOk =
-              isWallSpotClearOfMep(wxT, mountY, wzT, cxT, czT) &&
-              !riserHitsBlockingMep(cxT, mountY, czT)
-            return { ok: wetOk && mepOk, wx: wxT, wz: wzT }
-          }
-          let chosenSpot = isSpanTCompliant(snappedT)
-          if (!chosenSpot.ok) {
-            const scanCandidates: number[] = []
-            for (let step = 1; step <= 12; step++) {
-              const dt = step * 0.25
-              if (snappedT + dt <= s1 - 0.16) scanCandidates.push(snappedT + dt)
-              if (snappedT - dt >= s0 + 0.16) scanCandidates.push(snappedT - dt)
-            }
-            for (const candT of scanCandidates) {
-              const res = isSpanTCompliant(candT)
-              if (res.ok && !isNearExisting([res.wx, mountY, res.wz], rot, 0.48)) {
-                chosenSpot = res
-                break
+        // Subdivide [s0, s1] into contiguous same-zone sub-spans so open-plan multi-zone walls
+        // (e.g., Living + Kitchen sharing one exterior wall) populate every interior zone cleanly.
+        const probeZoneAtT = (tVal: number): ZoneInfo | null =>
+          zoneAtPoint(
+            zones,
+            wall.start[0] + wall.dx * tVal + wall.nx * sign * probeOffset,
+            wall.start[1] + wall.dz * tVal + wall.nz * sign * probeOffset,
+          )
+        const sampleCount = Math.max(1, Math.ceil(spanLen / 0.5))
+        const zoneSubSpans: Array<{ zone: ZoneInfo | null; start: number; end: number; lastMid: number }> = []
+        for (let k = 0; k < sampleCount; k++) {
+          const a = s0 + (spanLen * k) / sampleCount
+          const b = s0 + (spanLen * (k + 1)) / sampleCount
+          const mid = (a + b) / 2
+          const zSample = probeZoneAtT(mid)
+          const prev = zoneSubSpans[zoneSubSpans.length - 1]
+          if (prev && (prev.zone?.id ?? null) === (zSample?.id ?? null)) {
+            prev.end = b
+            prev.lastMid = mid
+          } else {
+            let boundary = a
+            if (prev) {
+              let lo = prev.lastMid
+              let hi = mid
+              const prevId = prev.zone?.id ?? null
+              for (let iter = 0; iter < 4; iter++) {
+                const m = (lo + hi) / 2
+                if ((probeZoneAtT(m)?.id ?? null) === prevId) {
+                  lo = m
+                } else {
+                  hi = m
+                }
               }
+              boundary = (lo + hi) / 2
+              prev.end = boundary
+            }
+            zoneSubSpans.push({ zone: zSample, start: boundary, end: b, lastMid: mid })
+          }
+        }
+
+        const wRule = resolveWallFramingRule(bonesCtx, wall.id)
+        const rot = sign === 1 ? wall.yaw : wall.yaw + Math.PI
+
+        for (const sub of zoneSubSpans) {
+          const z = sub.zone
+          if (!z || isOutdoorCategory(z.category)) continue
+          const zs0 = sub.start
+          const zs1 = sub.end
+          const cat = z.category
+          // Bathrooms, hallways, & closets don't use 6ft/12ft wall-perimeter spacing (handled per-room below)
+          if (isBathroom(cat) || isHallway(cat) || CLOSET_PATTERN.test(cat)) continue
+
+          const zMidT = (zs0 + zs1) / 2
+          const zmx = wall.start[0] + wall.dx * zMidT
+          const zmz = wall.start[1] + wall.dz * zMidT
+          const oppZone = zoneAtPoint(zones, zmx - wall.nx * sign * probeOffset, zmz - wall.nz * sign * probeOffset)
+          const isInteriorPartition = oppZone !== null && !isOutdoorCategory(oppZone.category)
+          const isOpenPlanLivingKitchen = isKitchen(cat) && isPrimaryCommonZone(cat)
+          const kit = isKitchen(cat)
+          const isCountertopWall = kit && (!isOpenPlanLivingKitchen || isInteriorPartition)
+          const gar = isGarage(cat)
+          const laun = isLaundry(cat)
+          const bsmt = isBasementOrUtility(cat)
+          const maxSpacingM = isCountertopWall ? 1.22 : 3.66 // 4 ft kitchen countertop (210.52(C)) vs 12 ft habitable (210.52(A))
+          const minWallM = isCountertopWall ? 0.45 : 0.61 // 24" (0.61m) wall rule
+          if (zs1 - zs0 < minWallM) continue
+          const mountY = isCountertopWall ? 1.12 : gar ? 1.22 : 0.38
+
+          // Subtract window openings that block this zone's resolved mountY before spacing outlets per usable sub-segment.
+          const blockingWindows = wall.openings.filter(
+            (o) => o.kind === 'window' && isOpeningBlockingMountY(o, false, mountY) && o.tMax > zs0 && o.tMin < zs1,
+          )
+          const usableSpans: Array<[number, number]> = []
+          if (blockingWindows.length === 0) {
+            usableSpans.push([zs0, zs1])
+          } else {
+            let cursor = zs0
+            for (const op of blockingWindows) {
+              if (op.tMin > cursor + 0.05) {
+                usableSpans.push([cursor, Math.min(zs1, op.tMin)])
+              }
+              cursor = Math.max(cursor, op.tMax)
+            }
+            if (zs1 > cursor + 0.05) {
+              usableSpans.push([cursor, zs1])
             }
           }
-          if (!chosenSpot.ok) continue
-          const wx = chosenSpot.wx
-          const wz = chosenSpot.wz
 
-          let circuitGroup = `${z.name} Receptacles`
-          let necRef = 'NEC 210.52(A)'
-          let requiresGfci = false
-          let requiresAfci = occupancy === 'residential' && isHabitableAfci(cat)
-          let breakerAmps = occupancy === 'commercial' ? 20 : 15
+          let placedInZoneSubSpan = false
+          let spanOutletIdx = 0
+          for (const [us0, us1] of usableSpans) {
+            if ((gar || laun || bsmt) && placedInZoneSubSpan) break
+            const uLen = us1 - us0
+            if (uLen < minWallM) continue
+            // For garage/laundry/basement, place at most 1 receptacle per wall span (min 1 required by NEC)
+            const count = gar || laun || bsmt ? 1 : Math.max(1, Math.ceil(uLen / maxSpacingM))
+            // Clamp stud-snap shift strictly within remaining NEC 210.52(A) 6ft/12ft or 210.52(C) 2ft/4ft slack
+            const necSlackM =
+              gar || laun || bsmt
+                ? wRule.spacingIn * 0.0254 * 0.75
+                : Math.max(0, (maxSpacingM - uLen / count) / 2 - 0.01)
+            for (let i = 0; i < count; i++) {
+              const rawT = us0 + ((i + 0.5) / count) * uLen
+              const snappedT = snapWallOffsetToStud(wall.length, rawT, {
+                spanMin: us0,
+                spanMax: us1,
+                rule: wRule,
+                maxShiftM: necSlackM,
+              }).offsetM
+              // REAL-ELC-02: Validate against tub/shower 3 ft zone, sink basin, stove, and MEP equipment/terminals/risers;
+              // shift along the same wall span if blocked, or skip if the entire span is obstructed.
+              const isSpanTCompliant = (tVal: number): { ok: boolean; wx: number; wz: number } => {
+                const hitsOpeningAtMountY = wall.openings.some(
+                  (o) => isOpeningBlockingMountY(o, false, mountY) && tVal > o.tMin && tVal < o.tMax,
+                )
+                if (hitsOpeningAtMountY) return { ok: false, wx: 0, wz: 0 }
+                const cxT = wall.start[0] + wall.dx * tVal
+                const czT = wall.start[1] + wall.dz * tVal
+                const wxT = round3(cxT + wall.nx * sign * faceOff)
+                const wzT = round3(czT + wall.nz * sign * faceOff)
+                const pZoneT = zoneAtPoint(zones, cxT + wall.nx * sign * probeOffset, czT + wall.nz * sign * probeOffset)
+                if (pZoneT && pZoneT.id !== z.id) return { ok: false, wx: wxT, wz: wzT }
+                const wetOk = checkWetFixtureCompliance(wxT, mountY, wzT, 'receptacle', z.id).ok
+                const mepOk =
+                  isWallSpotClearOfMep(wxT, mountY, wzT, cxT, czT) &&
+                  !riserHitsBlockingMep(cxT, mountY, czT)
+                return { ok: wetOk && mepOk, wx: wxT, wz: wzT }
+              }
+              let chosenSpot = isSpanTCompliant(snappedT)
+              if (!chosenSpot.ok) {
+                const scanCandidates: number[] = []
+                for (let step = 1; step <= 12; step++) {
+                  const dt = step * 0.25
+                  if (snappedT + dt <= us1 - 0.16) scanCandidates.push(snappedT + dt)
+                  if (snappedT - dt >= us0 + 0.16) scanCandidates.push(snappedT - dt)
+                }
+                for (const candT of scanCandidates) {
+                  const res = isSpanTCompliant(candT)
+                  if (res.ok && !isNearExisting([res.wx, mountY, res.wz], rot, 0.48)) {
+                    chosenSpot = res
+                    break
+                  }
+                }
+              }
+              if (!chosenSpot.ok) continue
+              const wx = chosenSpot.wx
+              const wz = chosenSpot.wz
 
-          if (kit) {
-            kitchenCounterIdx += 1
-            // NEC 210.11(C)(1): Split kitchen countertop outlets across 2x dedicated 20A SAB circuits
-            circuitGroup = kitchenCounterIdx % 2 === 1 ? 'Kitchen SAB-1 (20A)' : 'Kitchen SAB-2 (20A)'
-            necRef = 'NEC 210.52(C) / 210.11(C)(1)'
-            requiresGfci = true
-            requiresAfci = occupancy === 'residential'
-            breakerAmps = 20
-          } else if (gar) {
-            circuitGroup = 'Garage GFCI (20A)'
-            necRef = 'NEC 210.52(G)(1) / 210.11(C)(4)'
-            requiresGfci = true
-            requiresAfci = false
-            breakerAmps = 20
-          } else if (laun) {
-            circuitGroup = 'Laundry GFCI (20A)'
-            necRef = 'NEC 210.52(F) / 210.11(C)(2)'
-            requiresGfci = true
-            requiresAfci = occupancy === 'residential'
-            breakerAmps = 20
-          } else if (bsmt) {
-            circuitGroup = 'Basement GFCI (20A)'
-            necRef = 'NEC 210.52(G)(3) / 210.8(A)(5)'
-            requiresGfci = true
-            requiresAfci = false
-            breakerAmps = 20
+              let circuitGroup = `${z.name} Receptacles`
+              let necRef = 'NEC 210.52(A)'
+              let requiresGfci = false
+              let requiresAfci = occupancy === 'residential' && isHabitableAfci(cat)
+              let breakerAmps = occupancy === 'commercial' ? 20 : 15
+
+              if (kit) {
+                kitchenCounterIdx += 1
+                // NEC 210.11(C)(1): Split kitchen countertop outlets across 2x dedicated 20A SAB circuits
+                circuitGroup = kitchenCounterIdx % 2 === 1 ? 'Kitchen SAB-1 (20A)' : 'Kitchen SAB-2 (20A)'
+                necRef = 'NEC 210.52(C) / 210.11(C)(1)'
+                requiresGfci = true
+                requiresAfci = occupancy === 'residential'
+                breakerAmps = 20
+              } else if (gar) {
+                circuitGroup = 'Garage GFCI (20A)'
+                necRef = 'NEC 210.52(G)(1) / 210.11(C)(4)'
+                requiresGfci = true
+                requiresAfci = false
+                breakerAmps = 20
+              } else if (laun) {
+                circuitGroup = 'Laundry GFCI (20A)'
+                necRef = 'NEC 210.52(F) / 210.11(C)(2)'
+                requiresGfci = true
+                requiresAfci = occupancy === 'residential'
+                breakerAmps = 20
+              } else if (bsmt) {
+                circuitGroup = 'Basement GFCI (20A)'
+                necRef = 'NEC 210.52(G)(3) / 210.8(A)(5)'
+                requiresGfci = true
+                requiresAfci = false
+                breakerAmps = 20
+              }
+
+              spanOutletIdx += 1
+              const added = addPlanned({
+                name: `${z.name} ${requiresGfci ? 'GFCI' : 'Outlet'} ${spanOutletIdx}`,
+                position: [wx, mountY, wz],
+                rotation: rot,
+                deviceKind: requiresGfci && protectionMode === 'gfci-receptacles' ? 'gfci' : 'duplex',
+                circuitGroup,
+                necRef,
+                requiresGfci,
+                requiresAfci,
+                breakerAmps,
+                loadVa: 180,
+                boxType:
+                  occupancy === 'commercial'
+                    ? '4-sq-2.125'
+                    : requiresGfci
+                      ? 'single-gang-deep'
+                      : 'single-gang-standard',
+                wireGauge: breakerAmps >= 20 ? '12' : '14',
+              })
+              if (added) placedInZoneSubSpan = true
+            }
           }
-
-          addPlanned({
-            name: `${z.name} ${requiresGfci ? 'GFCI' : 'Outlet'} ${i + 1}`,
-            position: [wx, mountY, wz],
-            rotation: rot,
-            deviceKind: requiresGfci && protectionMode === 'gfci-receptacles' ? 'gfci' : 'duplex',
-            circuitGroup,
-            necRef,
-            requiresGfci,
-            requiresAfci,
-            breakerAmps,
-            loadVa: 180,
-            boxType:
-              occupancy === 'commercial'
-                ? '4-sq-2.125'
-                : requiresGfci
-                  ? 'single-gang-deep'
-                  : 'single-gang-standard',
-            wireGauge: breakerAmps >= 20 ? '12' : '14',
-          })
         }
       }
     }
@@ -4374,7 +4503,7 @@ export function planNecAutoPopulate(
             }
           }
         }
-        const wantsThreeWay = cat === 'hallway' || zoneDoorCount >= 2 || z.areaM2 >= 22
+        const wantsThreeWay = isHallway(cat) || zoneDoorCount >= 2 || z.areaM2 >= 22
 
         const switchSpot1 = snapToZoneWall(z, {
           mountY: 1.22,
@@ -4452,9 +4581,9 @@ export function planNecAutoPopulate(
     const stPos: Vec3 = Array.isArray(st.position)
       ? [Number(st.position[0]), Number(st.position[1]), Number(st.position[2])]
       : [0, 0, 0]
-    const stRot = typeof st.rotation === 'number' ? st.rotation : 0
+    const stRot = extractNodeYawRad(st.rotation)
     const stWidth = typeof st.width === 'number' ? st.width : 1.0
-    const runLen = 2.8
+    const runLen = typeof st.length === 'number' && st.length > 0 ? st.length : 2.8
     const cos = Math.cos(stRot)
     const sin = Math.sin(stRot)
     const sideOff = stWidth / 2 + 0.14
@@ -4527,14 +4656,75 @@ export function planNecAutoPopulate(
         wireGauge: occupancy === 'commercial' ? '12' : '14',
       })
 
-      // Stairwell overhead light fixture
+      // Stairwell overhead light fixture (avoiding ceiling ducts, beams, and pipes)
+      const stairCeilingMaxY = cavities.hasAttic
+        ? Math.max(levelHeight + 0.65, cavities.atticY + 0.5)
+        : Math.max(levelHeight + 0.25, ceilingLightY + 0.25)
+      const stairCeilingMinY = Math.min(effectiveChaseY - 0.15, ceilingLightY - 0.35)
+      const stairLightBlocked = (px: number, pz: number, tight = false): boolean => {
+        if (!checkWetFixtureCompliance(px, ceilingLightY, pz, 'luminaire').ok) return true
+        for (const obs of obstacles) {
+          const b = obs.box
+          if (b.max[1] < stairCeilingMinY || b.min[1] > stairCeilingMaxY) continue
+          const pad = tight
+            ? Math.max(obs.requiredClearanceM, 0.05) + 0.035
+            : Math.max(0.24, obs.requiredClearanceM + 0.1)
+          if (
+            px >= b.min[0] - pad &&
+            px <= b.max[0] + pad &&
+            pz >= b.min[2] - pad &&
+            pz <= b.max[2] + pad
+          ) {
+            return true
+          }
+        }
+        return false
+      }
+      const stairBaseX = stPos[0] + (runLen / 2) * sin
+      const stairBaseZ = stPos[2] + (runLen / 2) * cos
+      let stairLumX = round3(stairBaseX)
+      let stairLumZ = round3(stairBaseZ)
+      if (stairLightBlocked(stairLumX, stairLumZ, false)) {
+        const maxAlong = Math.max(0.4, runLen * 0.45)
+        const stairLumOffsets: Array<readonly [number, number]> = [
+          [0.4, 0],
+          [-0.4, 0],
+          [0, 0.35],
+          [0, -0.35],
+          [0.4, 0.35],
+          [-0.4, 0.35],
+          [0.4, -0.35],
+          [-0.4, -0.35],
+          [0.8, 0],
+          [-0.8, 0],
+          [0.8, 0.35],
+          [-0.8, 0.35],
+          [0.8, -0.35],
+          [-0.8, -0.35],
+          [1.1, 0],
+          [-1.1, 0],
+          [0, 0.65],
+          [0, -0.65],
+        ]
+        let foundStairSpot = false
+        for (const tight of [false, true]) {
+          for (const [dAlongRaw, dLat] of stairLumOffsets) {
+            if (Math.abs(dAlongRaw) > maxAlong) continue
+            const tx = round3(stairBaseX + dAlongRaw * sin + dLat * cos)
+            const tz = round3(stairBaseZ + dAlongRaw * cos - dLat * sin)
+            if (!stairLightBlocked(tx, tz, tight) && !isNearExisting([tx, ceilingLightY, tz], stRot, 0.45)) {
+              stairLumX = tx
+              stairLumZ = tz
+              foundStairSpot = true
+              break
+            }
+          }
+          if (foundStairSpot) break
+        }
+      }
       addPlanned({
         name: `${label} Overhead Light`,
-        position: [
-          round3(stPos[0] + (runLen / 2) * sin),
-          ceilingLightY,
-          round3(stPos[2] + (runLen / 2) * cos),
-        ],
+        position: [stairLumX, ceilingLightY, stairLumZ],
         rotation: stRot,
         deviceKind: 'luminaire',
         circuitGroup: 'Stairway & Hall Lighting',
@@ -4711,7 +4901,18 @@ export function planNecAutoPopulate(
   }
 
   // Guarantee at least 1 grade-accessible Outdoor WR GFCI on the ground story (NEC 210.52(E)(1))
-  if (isGroundStory && exteriorDoorCount === 0 && !planned.some((p) => p.circuitGroup === 'Outdoor GFCI') && walls.length > 0) {
+  if (
+    isGroundStory &&
+    exteriorDoorCount === 0 &&
+    !planned.some((p) => p.circuitGroup === 'Outdoor GFCI') &&
+    !existingDevices.some(
+      (d) =>
+        d.deviceKind === 'weatherproof-gfci' ||
+        d.isExterior === true ||
+        (d.metadata as { isExterior?: boolean } | undefined)?.isExterior === true,
+    ) &&
+    walls.length > 0
+  ) {
     // Stay clear of exterior Plumbing hose-bibb vertical supply risers, sinks, tubs, and MEP equipment
     const exteriorSpotBlocked = (px: number, pz: number): boolean => {
       if (!checkWetFixtureCompliance(px, 0.45, pz, 'receptacle').ok) return true
@@ -5032,7 +5233,6 @@ export function planNecAutoPopulate(
     const anyContinuous = ordered.some((d) => d.continuous)
     const phases: 1 | 3 = circuitPoles === 3 ? 3 : 1
     let circuitWireGauge: WireGauge = minWireGaugeForBreakerAmps(breakerAmps)
-    let tradeSize: ConduitTradeSize = '3/4"'
 
     const obstaclesForTarget = (ignoreIds: readonly (string | undefined)[]) => {
       const skip = new Set(ignoreIds.filter((v): v is string => typeof v === 'string' && v.length > 0))
@@ -5061,6 +5261,18 @@ export function planNecAutoPopulate(
       racewayType === 'nm-b' && isWetExteriorGroundDrop && !nmbAllowedForDrop
         ? 'mc'
         : racewayType
+
+    const ampGauge = recommendWireGauge({
+      material: 'cu',
+      insulationRating: '90C',
+      racewayType: runRacewayType,
+      ambientTempC: 30,
+      currentCarryingCount: circuitPoles === 3 ? 3 : 2,
+      loadAmps: circuitLoadAmps,
+      continuousLoad: anyContinuous,
+      breakerAmps,
+    })
+    circuitWireGauge = largerGauge(circuitWireGauge, ampGauge)
 
     const hrRoute = (() => {
       if (!includeWiring || ordered.length === 0) return null
@@ -5122,16 +5334,6 @@ export function planNecAutoPopulate(
       // Distributed-load voltage drop centroid: full home-run distance plus half of the daisy-chain span
       const effectiveDropFt =
         hrRoute.routedLengthFt + 0.5 * hopRoutes.reduce((sum, r) => sum + r.routedLengthFt, 0)
-      const ampGauge = recommendWireGauge({
-        material: 'cu',
-        insulationRating: '90C',
-        racewayType: runRacewayType,
-        ambientTempC: 30,
-        currentCarryingCount: circuitPoles === 3 ? 3 : 2,
-        loadAmps: circuitLoadAmps,
-        continuousLoad: anyContinuous,
-        breakerAmps,
-      })
       const vdCheck = calculateVoltageDrop({
         wireGauge: ampGauge,
         material: 'cu',
@@ -5141,29 +5343,40 @@ export function planNecAutoPopulate(
         phases,
         maxDropPct: 3.0,
       })
-      circuitWireGauge = largerGauge(largerGauge(circuitWireGauge, ampGauge), vdCheck.recommendedGauge)
+      circuitWireGauge = largerGauge(circuitWireGauge, vdCheck.recommendedGauge)
+    }
 
+    const resolveRunTradeSize = (
+      routedLengthM: number,
+      conductorCount: number,
+    ): ConduitTradeSize => {
       if (runRacewayType === 'emt' || runRacewayType === 'pvc-40' || runRacewayType === 'rmc') {
         const fill = calculateConduitFill({
           conduitType: runRacewayType,
           tradeSize: '3/4"',
-          conductors: [{ gauge: circuitWireGauge, count: circuitPoles === 3 ? 4 : 3 }],
-          lengthInches: hrRoute.routedLengthM * METERS_TO_FEET * 12,
+          conductors: [{ gauge: circuitWireGauge, count: conductorCount }],
+          lengthInches: routedLengthM * METERS_TO_FEET * 12,
         })
-        if (!fill.compliant) tradeSize = fill.recommendedTradeSize
+        if (!fill.compliant) return fill.recommendedTradeSize
       }
+      return '3/4"'
     }
 
     // Materialize finalized PlannedDeviceSpecs using final circuitWireGauge & NEC 314.16 box-fill check
     const boxFillGauge: BoxFillGauge = clampToBoxFillGauge(circuitWireGauge)
+    const firstReceptIdx = ordered.findIndex(
+      (d) =>
+        d.deviceKind === 'duplex' ||
+        d.deviceKind === 'gfci' ||
+        d.deviceKind === 'weatherproof-gfci',
+    )
     const circuitDevices: PlannedDeviceSpec[] = ordered.map((item, idx) => {
-      const isFirstInChain = idx === 0
       const isLastInChain = idx === ordered.length - 1
       // Hybrid mode: first receptacle on a wet circuit is a physical GFCI outlet protecting downstream LOAD outlets!
       const makePhysicalGfci =
         anyGfci &&
         (item.deviceKind === 'duplex' || item.deviceKind === 'gfci') &&
-        (protectionMode === 'gfci-receptacles' || (protectionMode === 'hybrid' && isFirstInChain))
+        (protectionMode === 'gfci-receptacles' || (protectionMode === 'hybrid' && idx === firstReceptIdx))
       const deviceKind = makePhysicalGfci ? 'gfci' : item.deviceKind
       const isSmoke = deviceKind === 'smoke-co'
       const prevIsSmoke = idx > 0 && ordered[idx - 1]!.deviceKind === 'smoke-co'
@@ -5225,6 +5438,7 @@ export function planNecAutoPopulate(
       totalAvoided += hrRoute.avoidedObstacles.length
 
       // A. HOME RUN: Panel -> First Device on circuit (yielding around all Plumbing, HVAC, Structural)
+      const hrTotalConductors = circuitPoles === 3 ? 4 : 3
       plannedRuns.push({
         tempId: `auto_run_${runSeq++}`,
         name: `CKT-${ckt} Home Run (${bucket.groupName})`,
@@ -5235,10 +5449,10 @@ export function planNecAutoPopulate(
         circuitNumber: ckt,
         occupancy,
         racewayType: runRacewayType,
-        tradeSize,
+        tradeSize: resolveRunTradeSize(hrRoute.routedLengthM, hrTotalConductors),
         wireGauge: circuitWireGauge,
         currentCarryingCount: circuitPoles === 3 ? 3 : 2,
-        totalConductorCount: circuitPoles === 3 ? 4 : 3,
+        totalConductorCount: hrTotalConductors,
         loadAmps: circuitLoadAmps,
         continuous: anyContinuous,
         voltage,
@@ -5263,6 +5477,7 @@ export function planNecAutoPopulate(
         totalAvoided += hopRoute.avoidedObstacles.length
         const isSmokeInterconnect =
           fromDev.deviceKind === 'smoke-co' && toDev.deviceKind === 'smoke-co'
+        const hopTotalConductors = isSmokeInterconnect ? 4 : circuitPoles === 3 ? 4 : 3
 
         plannedRuns.push({
           tempId: `auto_run_${runSeq++}`,
@@ -5276,10 +5491,10 @@ export function planNecAutoPopulate(
           circuitNumber: ckt,
           occupancy,
           racewayType: runRacewayType,
-          tradeSize,
+          tradeSize: resolveRunTradeSize(hopRoute.routedLengthM, hopTotalConductors),
           wireGauge: circuitWireGauge,
           currentCarryingCount: circuitPoles === 3 ? 3 : 2,
-          totalConductorCount: isSmokeInterconnect ? 4 : circuitPoles === 3 ? 4 : 3,
+          totalConductorCount: hopTotalConductors,
           loadAmps: Math.max(1, Math.round(((circuitLoadAmps * (circuitDevices.length - i - 1)) / circuitDevices.length) * 100) / 100),
           continuous: anyContinuous,
           voltage,
@@ -5636,7 +5851,13 @@ export function findNextWallPlacement(
     const fanRoomRank = (z: ZoneInfo): number => {
       if (kind !== 'ceiling-fan') return isGenericAutoRoom(z.name) ? 0 : 1
       if (isGenericAutoRoom(z.name)) return 1
-      if (isGarage(z.category) || isBathroom(z.category) || z.category === 'closet' || z.category === 'utility' || z.category === 'hallway') {
+      if (
+        isGarage(z.category) ||
+        isBathroom(z.category) ||
+        CLOSET_PATTERN.test(z.category) ||
+        isBasementOrUtility(z.category) ||
+        isHallway(z.category)
+      ) {
         return 0
       }
       return 3
@@ -5789,7 +6010,7 @@ export function planDeviceAutoConnection(
   const panelNode =
     (draft.panelId ? nodes[draft.panelId] : undefined) ??
     all.find((n) => n.type === 'electrical:panel' && belongsToLevel(nodes, n, levelId)) ??
-    all.find((n) => n.type === 'electrical:panel')
+    all.find((n) => n.type === 'electrical:panel' && isPanelInSameBuilding(nodes, n, levelId))
 
   if (!panelNode || panelNode.type !== 'electrical:panel') {
     const zonesNoPanel = extractZones(nodes, levelId)
@@ -5827,6 +6048,12 @@ export function planDeviceAutoConnection(
   }
 
   const zones = extractZones(nodes, levelId)
+  const interiorZonePolygons = zones
+    .filter((z) => !isOutdoorCategory(z.category))
+    .map((z) => z.polygon)
+  const outdoorZonePolygons = zones
+    .filter((z) => isOutdoorCategory(z.category))
+    .map((z) => z.polygon)
   const routingWalls = extractRoutingWalls(nodes, levelId)
   const cavities = extractRoutingCavities(nodes, levelId)
   const obstacles = extractTradeObstacles(nodes, levelId)
@@ -5892,6 +6119,15 @@ export function planDeviceAutoConnection(
       )
       if (cktHasGfci) return false
       return true
+    }
+    if (
+      (draft.gfciProtected ||
+        targetIsWet ||
+        draft.deviceKind === 'gfci' ||
+        draft.deviceKind === 'weatherproof-gfci') &&
+      cktPeers.some((p) => p.deviceKind === 'smoke-co')
+    ) {
+      return false
     }
 
     // NEC 210.11(C)(1)/(3) circuit isolation: never mix bath/kitchen circuits with other rooms
@@ -5992,7 +6228,7 @@ export function planDeviceAutoConnection(
           ? '12'
           : '14'
     ) as WireGauge
-    const minAmpGauge: WireGauge = cktBreakerAmps >= 20 ? '12' : '14'
+    const minAmpGauge: WireGauge = minWireGaugeForBreakerAmps(cktBreakerAmps)
     const baseWireGauge = largerGauge(anchorGauge, minAmpGauge)
     const route = routeElectricalRun(anchorPos, draft.position, obstacles, {
       preferredChaseY: effectiveChaseY,
@@ -6003,6 +6239,8 @@ export function planDeviceAutoConnection(
       cavities,
       nodes,
       levelId,
+      interiorPolygons: interiorZonePolygons,
+      outdoorPolygons: outdoorZonePolygons,
     })
 
     // Check NEC 210.19(A) branch voltage drop across existing circuit upstream run + new daisy-chain hop
@@ -6169,10 +6407,12 @@ export function planDeviceAutoConnection(
     clearanceM: 0.05,
     walls: routingWalls,
     racewayType,
-    wireGauge: breakerAmps >= 20 ? '12' : '14',
+    wireGauge: largerGauge(draft.wireGauge, minWireGaugeForBreakerAmps(breakerAmps)),
     cavities,
     nodes,
     levelId,
+    interiorPolygons: interiorZonePolygons,
+    outdoorPolygons: outdoorZonePolygons,
   })
 
   const ccc = draft.poles === 3 ? 3 : 2
@@ -6214,7 +6454,7 @@ export function planDeviceAutoConnection(
   }
 
   const boxFillGauge: BoxFillGauge = clampToBoxFillGauge(wireGauge)
-  const newConductorCount = draft.poles === 3 ? 3 : draft.poles === 2 ? 3 : 2
+  const newConductorCount = draft.poles === 3 ? 3 : 2
   let newBoxType = draft.boxType
   const newBoxCheck = calculateBoxFill({
     boxType: newBoxType,

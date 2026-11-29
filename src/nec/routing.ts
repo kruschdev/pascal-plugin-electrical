@@ -540,6 +540,53 @@ export function roofYAt(x: number, z: number, env: PitchedRoofEnvelope): number 
   return fallbackGableY
 }
 
+function explicitRoofSurfaceYAt(x: number, z: number, env: PitchedRoofEnvelope): number | null {
+  const shell = roofEnvelopeShellMap.get(env)
+  if (shell) {
+    return shell.roofSurfaceY(x, z)
+  }
+  if (env.explicitSegs && env.explicitSegs.length > 0) {
+    let bestSegY: number | null = null
+    for (const seg of env.explicitSegs) {
+      const segY = evaluateRoofSegmentSurfaceY(explicitRoofSegToCanonical(seg), x, z, {
+        clampOverhangToEave: true,
+        footprintPadM: 0.15,
+      })
+      if (segY !== null && (bestSegY === null || segY > bestSegY)) {
+        bestSegY = segY
+      }
+    }
+    return bestSegY
+  }
+  return null
+}
+
+function computeRoofEnvMaxRidgeY(env: PitchedRoofEnvelope): number {
+  const shell = roofEnvelopeShellMap.get(env)
+  if (shell && shell.segments.length > 0) {
+    return shell.maxRidgeY
+  }
+  if (env.explicitSegs && env.explicitSegs.length > 0) {
+    let maxPeakY = Number.NEGATIVE_INFINITY
+    for (const seg of env.explicitSegs) {
+      const canon = explicitRoofSegCanonicalMap.get(seg)
+      const segPeakY = canon
+        ? canon.peakY
+        : seg.roofType === 'flat' || seg.slopeTan <= 1e-4
+          ? seg.eaveY
+          : seg.roofType === 'shed'
+            ? seg.eaveY + seg.halfD * 2 * seg.slopeTan
+            : seg.eaveY + seg.halfD * seg.slopeTan
+      if (segPeakY > maxPeakY) maxPeakY = segPeakY
+    }
+    if (Number.isFinite(maxPeakY)) return maxPeakY
+  }
+  if (shell) {
+    return shell.maxRidgeY
+  }
+  return env.wallH + env.halfSpan * (env.pitchRiseOver12 / 12)
+}
+
 export type RoutingMode =
   | 'wall-manhattan'
   | 'attic-euclidean'
@@ -914,15 +961,31 @@ export function extractTradeObstacles(
       const s = node.start
       const e = node.end
       if (Array.isArray(s) && s.length >= 2 && Array.isArray(e) && e.length >= 2) {
-        const y = typeof node.elevationY === 'number' ? node.elevationY : 2.4
+        const startHas3 = s.length >= 3
+        const endHas3 = e.length >= 3
+        if (
+          (startHas3 && (typeof s[2] !== 'number' || !Number.isFinite(s[2]))) ||
+          (endHas3 && (typeof e[2] !== 'number' || !Number.isFinite(e[2])))
+        ) {
+          continue
+        }
+        const start3D = startHas3
+        const end3D = endHas3
+        const sx = Number(s[0])
+        const sz = Number(start3D ? s[2] : s[1])
+        const ex = Number(e[0])
+        const ez = Number(end3D ? e[2] : e[1])
+        if (!Number.isFinite(sx) || !Number.isFinite(sz) || !Number.isFinite(ex) || !Number.isFinite(ez)) {
+          continue
+        }
+        const rawSy = typeof node.elevationY === 'number' ? node.elevationY : start3D ? Number(s[1]) : 2.4
+        const rawEy = typeof node.elevationY === 'number' ? node.elevationY : end3D ? Number(e[1]) : 2.4
+        const sy = Number.isFinite(rawSy) ? rawSy : 2.4
+        const ey = Number.isFinite(rawEy) ? rawEy : 2.4
         const w =
           (typeof node.widthIn === 'number' ? node.widthIn : 3.5) * INCHES_TO_METERS
         const h =
           (typeof node.depthIn === 'number' ? node.depthIn : 11.875) * INCHES_TO_METERS
-        const sx = Number(s[0])
-        const sz = Number(s[1])
-        const ex = Number(e[0])
-        const ez = Number(e[1])
         const label = `structural beam ${String(node.designation ?? node.beamType ?? '')} (${node.id})`.trim()
         const isDiagonal = Math.abs(ex - sx) > 0.2 && Math.abs(ez - sz) > 0.2
         if (isDiagonal) {
@@ -931,8 +994,8 @@ export function extractTradeObstacles(
           for (let i = 0; i < steps; i++) {
             const t0 = i / steps
             const t1 = (i + 1) / steps
-            const p0: Vec3 = [sx + (ex - sx) * t0, y, sz + (ez - sz) * t0]
-            const p1: Vec3 = [sx + (ex - sx) * t1, y, sz + (ez - sz) * t1]
+            const p0: Vec3 = [sx + (ex - sx) * t0, sy + (ey - sy) * t0, sz + (ez - sz) * t0]
+            const p1: Vec3 = [sx + (ex - sx) * t1, sy + (ey - sy) * t1, sz + (ez - sz) * t1]
             obstacles.push({
               id: `${node.id}:seg${i}`,
               nodeId: node.id,
@@ -946,7 +1009,7 @@ export function extractTradeObstacles(
           }
         } else {
           const kNode =
-            typeof node.elevationY === 'number'
+            typeof node.elevationY === 'number' || start3D || end3D
               ? asKernelNode(node)
               : ({ ...asKernelNode(node), elevationY: 2.4 } as KernelSceneNodeLike)
           const prism = extractBeamPrism(kNode)
@@ -1133,6 +1196,25 @@ export function extractRoutingCavities(
     return !b || b === activeBuildingId
   }
 
+  let immediateLowerOrder = Number.NEGATIVE_INFINITY
+  for (const [lid, ord] of levelOrderById) {
+    if (lid !== activeLevelId && sameBuildingLevel(lid) && ord < activeLevelOrder && ord > immediateLowerOrder) {
+      immediateLowerOrder = ord
+    }
+  }
+  const activeHasExplicitLevel =
+    typeof activeLevel?.level === 'number' && Number.isFinite(activeLevel.level)
+  const isImmediateLowerLevel = (lid: string | null, ord: number): boolean => {
+    if (!lid || lid === activeLevelId || !sameBuildingLevel(lid)) return false
+    if (!levelOrderById.has(lid) || ord >= activeLevelOrder) return false
+    const lvlNode = nodes[lid]
+    const nHasExplicitLevel = typeof lvlNode?.level === 'number' && Number.isFinite(lvlNode.level)
+    if (activeHasExplicitLevel && nHasExplicitLevel) {
+      return ord >= activeLevelOrder - 1
+    }
+    return ord === immediateLowerOrder
+  }
+
   let hasAttic = false
   let hasCrawlSpace = false
   let crawlSpaceWet = false
@@ -1221,7 +1303,13 @@ export function extractRoutingCavities(
         hasAttic = true
         addSource('attic-zone')
       }
-      if (CRAWL_PATTERN.test(nameCat) && (nLevelId !== activeLevelId || /crawl\s*space|crawlspace|subfloor/i.test(nameCat))) {
+      if (
+        CRAWL_PATTERN.test(nameCat) &&
+        sameBuildingLevel(nLevelId) &&
+        (((nLevelId === activeLevelId || nLevelId === null) &&
+          /crawl\s*space|crawlspace|subfloor/i.test(nameCat)) ||
+          isImmediateLowerLevel(nLevelId, nLevelOrder))
+      ) {
         hasCrawlSpace = true
         addSource('crawlspace-zone')
         if (WET_CRAWL_PATTERN.test(nameCat) || meta.wet === true || meta.damp === true) {
@@ -1238,14 +1326,14 @@ export function extractRoutingCavities(
     }
   }
 
-  // Also check if a lower level below activeLevelOrder contains a crawlspace/basement/utility zone
+  // Also check if a lower level immediately below activeLevelOrder contains a crawlspace/basement/utility zone
   if (!hasCrawlSpace) {
     for (const n of all) {
       if (n.type !== 'zone') continue
       const nLevelId = resolveNodeLevelId(nodes, n)
       if (!nLevelId || nLevelId === activeLevelId || !sameBuildingLevel(nLevelId)) continue
       const nLevelOrder = levelOrderById.get(nLevelId) ?? 0
-      if (nLevelOrder >= activeLevelOrder) continue
+      if (!isImmediateLowerLevel(nLevelId, nLevelOrder)) continue
       const nameCat = `${typeof n.name === 'string' ? n.name : ''} ${typeof n.category === 'string' ? n.category : ''}`
       if (CRAWL_PATTERN.test(nameCat) || /utility|mechanical/i.test(nameCat)) {
         hasCrawlSpace = true
@@ -1258,9 +1346,7 @@ export function extractRoutingCavities(
     }
   }
 
-  const explicitRoofSegs = !hasUpperWallLevel
-    ? extractExplicitRoofSegments(nodes, activeLevelId, levelHeight)
-    : []
+  const explicitRoofSegs = extractExplicitRoofSegments(nodes, activeLevelId, levelHeight)
 
   return {
     hasAttic,
@@ -2744,10 +2830,10 @@ function buildCavityEuclideanPath(
 
     const eaveSafeY = round3(Math.max(0.2, roofEnv.wallH - 0.08))
     const slope = roofEnv.pitchRiseOver12 / 12
-    const maxDistFromRidge = roofEnv.halfSpan - (cavityY + roofMarginM - roofEnv.wallH) / slope
-    if (maxDistFromRidge <= 0.05) return null
-    const uMinSafe = roofEnv.ridgeCenter - maxDistFromRidge
-    const uMaxSafe = roofEnv.ridgeCenter + maxDistFromRidge
+    const maxDistFromRidge =
+      slope > 1e-4
+        ? roofEnv.halfSpan - (cavityY + roofMarginM - roofEnv.wallH) / slope
+        : Number.NEGATIVE_INFINITY
     const uStart = roofEnv.ridgeAlongX ? startPt[2] : startPt[0]
     const uEnd = roofEnv.ridgeAlongX ? endPt[2] : endPt[0]
 
@@ -2816,7 +2902,15 @@ function buildCavityEuclideanPath(
       }
 
       // Try ridge-tucked fallback shifted inward toward the gable ridge or explicit roof peak
-      const uSafe = round3(Math.max(uMinSafe, Math.min(uMaxSafe, (uStart + uEnd) / 2)))
+      const uSafe =
+        maxDistFromRidge > 0.05
+          ? round3(
+              Math.max(
+                roofEnv.ridgeCenter - maxDistFromRidge,
+                Math.min(roofEnv.ridgeCenter + maxDistFromRidge, (uStart + uEnd) / 2),
+              ),
+            )
+          : round3(roofEnv.ridgeCenter)
       const ridgeEntryX = roofEnv.ridgeAlongX ? round3(startPt[0]) : uSafe
       const ridgeEntryZ = roofEnv.ridgeAlongX ? uSafe : round3(startPt[2])
       const ridgeExitX = roofEnv.ridgeAlongX ? round3(endPt[0]) : uSafe
@@ -2848,6 +2942,10 @@ function buildCavityEuclideanPath(
       }
       return null
     }
+
+    if (maxDistFromRidge <= 0.05) return null
+    const uMinSafe = roofEnv.ridgeCenter - maxDistFromRidge
+    const uMaxSafe = roofEnv.ridgeCenter + maxDistFromRidge
 
     const du = uEnd - uStart
     const overlapsSafeBand =
@@ -3271,9 +3369,13 @@ export function routeElectricalRun(
         }
         const extState: { best: ExtCandidateResult | null } = { best: null }
         const extOpeningPrisms = base.openingPrisms
+        const triedT = new Set<number>()
 
         const evalWallShift = (tShift: number) => {
           const tClamped = Math.max(0.12, Math.min(eProj.len - 0.12, eProj.t + tShift))
+          const tKey = Math.round(tClamped * 100)
+          if (triedT.has(tKey)) return
+          triedT.add(tKey)
           const wallX = round3(eProj.wall.start[0] + eProj.dx * tClamped)
           const wallZ = round3(eProj.wall.start[1] + eProj.dz * tClamped)
           const wallExtX =
@@ -3405,10 +3507,19 @@ export function routeElectricalRun(
 
         if (extState.best) {
           const bestExtResult = extState.best
-          // Never return a clashing outdoor-split path if the direct obstacle-avoiding router finds fewer clashes
-          if (bestExtResult.clashes.length > 0 && !isGroundedExteriorDrop) {
+          // Never return a clashing or opening-piercing outdoor-split path if the direct obstacle-avoiding router finds fewer violations
+          if (
+            (bestExtResult.clashes.length > 0 || bestExtResult.openingHits > 0) &&
+            !isGroundedExteriorDrop
+          ) {
             const directFallback = routeElectricalRunCore(start, end, obstacles, options)
-            if (directFallback.remainingClashes.length < bestExtResult.clashes.length) {
+            const directOpeningHits = countPathOpeningHits(directFallback.path, extOpeningPrisms)
+            const directViol = directFallback.remainingClashes.length + directOpeningHits
+            const extViol = bestExtResult.clashes.length + bestExtResult.openingHits
+            if (
+              directViol < extViol &&
+              directFallback.remainingClashes.length <= bestExtResult.clashes.length
+            ) {
               return directFallback
             }
           }
@@ -4040,9 +4151,7 @@ function routeElectricalRunCore(
       : null
   const roofMarginM = conduitRadiusM + 0.065
   const ridgeMaxY = roofEnv
-    ? round3(
-        roofEnv.wallH + roofEnv.halfSpan * (roofEnv.pitchRiseOver12 / 12) - roofMarginM,
-      )
+    ? round3(computeRoofEnvMaxRidgeY(roofEnv) - roofMarginM)
     : round3(resolvedAtticY + 0.65)
   const maxCavityY = hasTrueRoofAttic
     ? round3(Math.min(resolvedAtticY + 0.65, ridgeMaxY))
@@ -4108,8 +4217,14 @@ function routeElectricalRunCore(
         }
       : null
 
+  const hasExplicitWingRoof = Boolean(
+    roofEnv &&
+      ((roofEnv.explicitSegs && roofEnv.explicitSegs.length > 0) ||
+        (roofEnvelopeShellMap.get(roofEnv)?.segments.length ?? 0) > 0),
+  )
   const pathViolatesRoof = (p: readonly Vec3[]): boolean => {
-    if (!hasTrueRoofAttic || !roofEnv) return false
+    if (!roofEnv) return false
+    if (!hasTrueRoofAttic && !hasExplicitWingRoof) return false
     for (let i = 0; i < p.length - 1; i++) {
       const a = p[i]!
       const b = p[i + 1]!
@@ -4130,8 +4245,15 @@ function routeElectricalRunCore(
         ) {
           continue
         }
-        if (py > roofYAt(px, pz, roofEnv) - roofMarginM + 1e-3) {
-          return true
+        if (hasTrueRoofAttic) {
+          if (py > roofYAt(px, pz, roofEnv) - roofMarginM + 1e-3) {
+            return true
+          }
+        } else {
+          const explicitSurfY = explicitRoofSurfaceYAt(px, pz, roofEnv)
+          if (explicitSurfY !== null && py > explicitSurfY - roofMarginM + 1e-3) {
+            return true
+          }
         }
       }
     }
@@ -4929,12 +5051,48 @@ function routeElectricalRunCore(
         // `upper-floor-joists` never shoot into Level 2 rooms and roof attics stay strictly below
         // `roofYAt(x, z) - roofMarginM`) AND lateral shifted attic paths inside the building wall envelope.
         if (bestAttic.clashes.length > 0 || (rawAtticClashes.length > 0 && bestAttic.score >= bestScore)) {
-          const atticStart = rawAttic[0]!
-          const atticEnd = rawAttic[rawAttic.length - 1]!
-          const sX = atticStart[0]
-          const sZ = atticStart[2]
-          const eX = atticEnd[0]
-          const eZ = atticEnd[2]
+          // Preserve any pre-riser / post-riser king-stud pier jog prefix/suffix from `rawAttic`
+          // (where the path stays below `eaveSafeY` to clear a raised window) instead of collapsing
+          // back to `rawAttic[0]` / `rawAttic[last]` and slicing straight through window glass.
+          const eaveLimitY = activeRoofEnv ? round3(Math.max(0.2, activeRoofEnv.wallH - 0.08)) : atticY
+          let firstAtticIdx = -1
+          let lastAtticIdx = -1
+          for (let i = 0; i < rawAttic.length; i++) {
+            if (rawAttic[i]![1] >= atticY - 0.02) {
+              if (firstAtticIdx < 0) firstAtticIdx = i
+              lastAtticIdx = i
+            }
+          }
+          let startPrefix: Vec3[] = [rawAttic[0]!]
+          if (firstAtticIdx > 0) {
+            const prev = rawAttic[firstAtticIdx - 1]!
+            const prev2 = firstAtticIdx >= 2 ? rawAttic[firstAtticIdx - 2]! : null
+            const isStartEaveTuck =
+              activeRoofEnv !== null &&
+              prev2 !== null &&
+              Math.abs(prev[1] - eaveLimitY) <= 0.02 &&
+              Math.hypot(prev[0] - prev2[0], prev[2] - prev2[2]) <= 0.02
+            const prefixEnd = isStartEaveTuck ? firstAtticIdx - 1 : firstAtticIdx
+            startPrefix = rawAttic.slice(0, Math.max(1, prefixEnd))
+          }
+          let endSuffix: Vec3[] = [rawAttic[rawAttic.length - 1]!]
+          if (lastAtticIdx >= 0 && lastAtticIdx < rawAttic.length - 1) {
+            const next = rawAttic[lastAtticIdx + 1]!
+            const next2 = lastAtticIdx + 2 < rawAttic.length ? rawAttic[lastAtticIdx + 2]! : null
+            const isEndEaveTuck =
+              activeRoofEnv !== null &&
+              next2 !== null &&
+              Math.abs(next[1] - eaveLimitY) <= 0.02 &&
+              Math.hypot(next[0] - next2[0], next[2] - next2[2]) <= 0.02
+            const suffixStart = isEndEaveTuck ? lastAtticIdx + 2 : lastAtticIdx + 1
+            endSuffix = rawAttic.slice(Math.min(rawAttic.length - 1, suffixStart))
+          }
+          const startRiserBase = startPrefix[startPrefix.length - 1]!
+          const endRiserBase = endSuffix[0]!
+          const sX = startRiserBase[0]
+          const sZ = startRiserBase[2]
+          const eX = endRiserBase[0]
+          const eZ = endRiserBase[2]
           const runDx = eX - sX
           const runDz = eZ - sZ
           const runLen = Math.hypot(runDx, runDz)
@@ -5000,19 +5158,43 @@ function routeElectricalRunCore(
                 cz = Math.max(envBounds.minZ, Math.min(envBounds.maxZ, cz))
               }
               if (activeRoofEnv && planeY > activeRoofEnv.wallH - 0.04) {
-                const slope = activeRoofEnv.pitchRiseOver12 / 12
-                const maxDist =
-                  activeRoofEnv.halfSpan - (planeY + roofMarginM - activeRoofEnv.wallH) / slope
-                if (maxDist <= 0.05) return null
-                const uMin = activeRoofEnv.ridgeCenter - maxDist
-                const uMax = activeRoofEnv.ridgeCenter + maxDist
-                if (activeRoofEnv.ridgeAlongX) {
-                  cz = round3(Math.max(uMin, Math.min(uMax, cz)))
+                if (activeRoofEnv.explicitSegs && activeRoofEnv.explicitSegs.length > 0) {
+                  if (planeY > roofYAt(cx, cz, activeRoofEnv) - roofMarginM + 1e-3) {
+                    const slope = activeRoofEnv.pitchRiseOver12 / 12
+                    const maxDist =
+                      slope > 1e-4
+                        ? activeRoofEnv.halfSpan - (planeY + roofMarginM - activeRoofEnv.wallH) / slope
+                        : Number.NEGATIVE_INFINITY
+                    if (maxDist > 0.05) {
+                      const uMin = activeRoofEnv.ridgeCenter - maxDist
+                      const uMax = activeRoofEnv.ridgeCenter + maxDist
+                      if (activeRoofEnv.ridgeAlongX) {
+                        cz = round3(Math.max(uMin, Math.min(uMax, cz)))
+                      } else {
+                        cx = round3(Math.max(uMin, Math.min(uMax, cx)))
+                      }
+                    }
+                    if (planeY > roofYAt(cx, cz, activeRoofEnv) - roofMarginM + 1e-3) {
+                      return null
+                    }
+                  }
                 } else {
-                  cx = round3(Math.max(uMin, Math.min(uMax, cx)))
-                }
-                if (planeY > roofYAt(cx, cz, activeRoofEnv) - roofMarginM + 1e-3) {
-                  return null
+                  const slope = activeRoofEnv.pitchRiseOver12 / 12
+                  const maxDist =
+                    slope > 1e-4
+                      ? activeRoofEnv.halfSpan - (planeY + roofMarginM - activeRoofEnv.wallH) / slope
+                      : Number.NEGATIVE_INFINITY
+                  if (maxDist <= 0.05) return null
+                  const uMin = activeRoofEnv.ridgeCenter - maxDist
+                  const uMax = activeRoofEnv.ridgeCenter + maxDist
+                  if (activeRoofEnv.ridgeAlongX) {
+                    cz = round3(Math.max(uMin, Math.min(uMax, cz)))
+                  } else {
+                    cx = round3(Math.max(uMin, Math.min(uMax, cx)))
+                  }
+                  if (planeY > roofYAt(cx, cz, activeRoofEnv) - roofMarginM + 1e-3) {
+                    return null
+                  }
                 }
               }
               return [cx, cz]
@@ -5041,7 +5223,7 @@ function routeElectricalRunCore(
                 activeRoofEnv !== null &&
                 planeY > activeRoofEnv.wallH - 0.04 &&
                 Math.hypot(eClamped[0] - eX, eClamped[1] - eZ) > 0.02
-              const pts: Vec3[] = [atticStart]
+              const pts: Vec3[] = [...startPrefix]
               if (needStartEave) {
                 pts.push([round3(sX), eaveSafeY, round3(sZ)])
               }
@@ -5053,9 +5235,9 @@ function routeElectricalRunCore(
               if (needEndEave) {
                 pts.push([round3(eX), eaveSafeY, round3(eZ)])
               }
-              pts.push(atticEnd)
+              pts.push(...endSuffix)
               const simplified = simplifyOrthogonalPath(pts)
-              if (activeRoofEnv && pathViolatesRoof(simplified)) return null
+              if (pathViolatesRoof(simplified)) return null
               return simplified
             }
 

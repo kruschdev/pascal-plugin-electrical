@@ -30,6 +30,7 @@ import {
   type PanelWireMetadata,
 } from '../cad/panel-interior'
 import type { PanelSchedule } from '../nec/panel-schedule'
+import { formatWireGauge } from '../nec/tables'
 
 type CameraPreset = 'full' | 'breakers' | 'main-bus' | 'left-gutter' | 'right-gutter'
 
@@ -115,6 +116,47 @@ export default function PanelInteriorView({
     setSelectedCircuit(null)
     setPickedMeta(null)
   }, [schedule.panelId])
+
+  // Reconcile picked circuit metadata whenever schedule changes (refresh edited values or clear removed circuits)
+  useEffect(() => {
+    if (selectedCircuit === null) return
+    let updatedSlot: PanelSchedule['rows'][number]['left'] = null
+    for (const row of schedule.rows) {
+      if (row.left && !row.left.isContinuation && row.left.circuitNumber === selectedCircuit) {
+        updatedSlot = row.left
+        break
+      }
+      if (row.right && !row.right.isContinuation && row.right.circuitNumber === selectedCircuit) {
+        updatedSlot = row.right
+        break
+      }
+    }
+    if (!updatedSlot) {
+      setSelectedCircuit(null)
+      setPickedMeta(null)
+      return
+    }
+    setPickedMeta((prev) =>
+      prev && prev.circuitNumber === selectedCircuit
+        ? {
+            ...prev,
+            description: updatedSlot.description,
+            poles: updatedSlot.poles,
+            breakerAmps: updatedSlot.breakerAmps,
+            wireGauge: updatedSlot.wireGauge,
+            conductorLabel:
+              prev.conductorLabel && prev.wireGauge
+                ? prev.conductorLabel.replace(
+                    `(${formatWireGauge(prev.wireGauge)})`,
+                    `(${formatWireGauge(updatedSlot.wireGauge)})`,
+                  )
+                : prev.conductorLabel,
+            loadVa: updatedSlot.loadVa,
+            deviceIds: updatedSlot.deviceIds,
+          }
+        : prev,
+    )
+  }, [schedule, selectedCircuit])
 
   // 1. Mount-only WebGLRenderer + ResizeObserver + Orbit/Raycaster lifecycle (zero context thrashing)
   useEffect(() => {
@@ -306,7 +348,7 @@ export default function PanelInteriorView({
     let hasPopulatedBreaker = false
     panelGroup.traverse((obj) => {
       const meta = obj.userData as Partial<PanelWireMetadata> | undefined
-      if (meta?.kind === 'breaker') {
+      if (meta?.kind === 'breaker' && typeof meta.circuitNumber === 'number') {
         populatedBox.expandByObject(obj)
         hasPopulatedBreaker = true
       }
@@ -343,7 +385,7 @@ export default function PanelInteriorView({
       center.z + 0.02,
     )
     rt.renderFrame()
-  }, [preset, presetTick, schedule.panelId, schedule.usedSpaces])
+  }, [preset, presetTick, schedule.panelId, schedule.usedSpaces, schedule.spaces])
 
   const phaseLegend =
     schedule.voltageSystem === '277/480V-3P'
@@ -366,7 +408,9 @@ export default function PanelInteriorView({
             { label: 'Leg L1', color: '#18181b' },
             { label: 'Leg L2', color: '#dc2626' },
             { label: 'Neutral', color: '#f8fafc' },
-            { label: 'Ground (Cu)', color: '#c87533' },
+            schedule.occupancy === 'commercial'
+              ? { label: 'Ground', color: '#16a34a' }
+              : { label: 'Ground (Cu)', color: '#c87533' },
           ]
 
   return (
@@ -506,7 +550,7 @@ export default function PanelInteriorView({
                 {pickedMeta.description ?? pickedMeta.kind}
               </strong>
               {pickedMeta.breakerAmps ? ` · ${pickedMeta.poles ?? 1}P-${pickedMeta.breakerAmps}A` : ''}
-              {pickedMeta.wireGauge ? ` · #${pickedMeta.wireGauge} AWG Cu` : ''}
+              {pickedMeta.wireGauge ? ` · ${formatWireGauge(pickedMeta.wireGauge)} Cu` : ''}
               {pickedMeta.loadVa !== undefined ? ` · ${pickedMeta.loadVa} VA` : ''}
               {pickedMeta.conductorLabel ? ` · ${pickedMeta.conductorLabel}` : ''}
             </div>

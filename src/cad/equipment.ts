@@ -806,7 +806,7 @@ export function buildDeviceCad(opts: DeviceCadOptions): Group {
   }
 
   // Wall-mounted rough-in box behind wall plane (z <= 0) + detailed trim/device on z > 0
-  const isSteelBox = boxType.startsWith('4-')
+  const isSteelBox = boxType.startsWith('4-sq-') || boxType.startsWith('4-11-16-')
   group.add(buildElectricalBoxCad(boxType, { includeMudRing: isSteelBox, mats }))
   const zFace = isSteelBox ? 0.013 : 0
 
@@ -1048,6 +1048,7 @@ function buildFilletedCurvePath(rawPoints: Vector3[], bendRadius: number): Curve
 
     if (cursor.distanceTo(startBend) > 1e-4) {
       curve.add(new LineCurve3(cursor, startBend))
+      cursor = startBend
     }
     if (startBend.distanceTo(endBend) > 1e-4) {
       curve.add(new QuadraticBezierCurve3(startBend, curr.clone(), endBend))

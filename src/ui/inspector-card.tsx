@@ -28,16 +28,18 @@ import {
 } from '../nec/sizing'
 import {
   type BoxType,
+  CONDUIT_SIZE_ORDER,
   type ConduitTradeSize,
   type ConductorMaterial,
   type InsulationRating,
   METERS_TO_FEET,
   type RacewayType,
-  type VoltageSystem,
-  type WireGauge,
   type WorkingSpaceCondition,
   clampToBoxFillGauge,
+  clampToBranchWireGauge,
+  formatWireGauge,
   getWorkingClearance110_26,
+  isZeroYokeDeviceKind,
   round2,
   usesSeparateRoughInBox,
 } from '../nec/tables'
@@ -134,7 +136,7 @@ export default function ElectricalInspectorCard({ node }: { node?: AnyNode }) {
         <div style={cardStyle}>
           <NodeViolationBanner findings={nodeFindings} onOpenAudit={openFullAudit} />
           <Row label="Enclosure" value="Integral / Self-Contained" />
-          <Row label="Conductor Size" value={`#${typeof raw.wireGauge === 'string' ? raw.wireGauge : '12'} AWG`} />
+          <Row label="Conductor Size" value={formatWireGauge(typeof raw.wireGauge === 'string' ? raw.wireGauge : '12')} />
         </div>
       )
     }
@@ -143,7 +145,7 @@ export default function ElectricalInspectorCard({ node }: { node?: AnyNode }) {
     const fill = calculateBoxFill({
       boxType,
       conductors: [{ gauge: wireGauge, count: typeof raw.conductorCount === 'number' ? raw.conductorCount : 4 }],
-      deviceYokeCount: typeof raw.yokeCount === 'number' ? raw.yokeCount : 1,
+      deviceYokeCount: typeof raw.yokeCount === 'number' ? raw.yokeCount : isZeroYokeDeviceKind(devKind) ? 0 : 1,
       internalClampCount: typeof raw.clampCount === 'number' ? raw.clampCount : 1,
       equipmentGroundCount: 1,
     })
@@ -166,17 +168,26 @@ export default function ElectricalInspectorCard({ node }: { node?: AnyNode }) {
     const { totalBendDegrees } = countPathBendDegrees(path)
     const clashCount = nodeFindings.filter((f) => f.category === 'trade-clash').length
     const racewayType = (typeof raw.racewayType === 'string' ? raw.racewayType : 'emt') as RacewayType
-    const wireGauge = (typeof raw.wireGauge === 'string' ? raw.wireGauge : '12') as WireGauge
+    const isRigidRaceway = racewayType === 'emt' || racewayType === 'pvc-40' || racewayType === 'rmc'
+    const wireGauge = clampToBranchWireGauge(typeof raw.wireGauge === 'string' ? raw.wireGauge : undefined, '12')
     const material = (raw.conductorMaterial === 'al' ? 'al' : 'cu') as ConductorMaterial
+    const insulationRating: InsulationRating =
+      raw.insulationRating === '60C' || raw.insulationRating === '75C' ? raw.insulationRating : '90C'
+    const ccc = typeof raw.currentCarryingCount === 'number' ? raw.currentCarryingCount : 2
+    const tradeSize: ConduitTradeSize =
+      typeof raw.tradeSize === 'string' && CONDUIT_SIZE_ORDER.includes(raw.tradeSize as ConduitTradeSize)
+        ? (raw.tradeSize as ConduitTradeSize)
+        : '3/4"'
+    const rawLenIn = polylineLengthM(path) * METERS_TO_FEET * 12
     const resolvedBreakerAmps = resolvedConduitBreakerAmps
     const amp = calculateDeratedAmpacity({
       wireGauge,
       material,
-      insulationRating: (raw.insulationRating as InsulationRating) ?? '90C',
+      insulationRating,
       racewayType,
       ambientTempC: typeof raw.ambientTempC === 'number' ? raw.ambientTempC : 30,
       rooftopExposed: raw.rooftopExposed === true,
-      currentCarryingCount: typeof raw.currentCarryingCount === 'number' ? raw.currentCarryingCount : 2,
+      currentCarryingCount: ccc,
       loadAmps: typeof raw.loadAmps === 'number' ? raw.loadAmps : 16,
       continuousLoad: raw.continuous === true,
       breakerAmps: resolvedBreakerAmps,
@@ -189,15 +200,19 @@ export default function ElectricalInspectorCard({ node }: { node?: AnyNode }) {
       voltage: typeof raw.voltage === 'number' ? raw.voltage : 120,
       phases: raw.phases === 3 ? 3 : 1,
     })
-    const fill =
-      racewayType === 'emt' || racewayType === 'pvc-40' || racewayType === 'rmc'
-        ? calculateConduitFill({
-            conduitType: racewayType,
-            tradeSize: (raw.tradeSize as ConduitTradeSize) ?? '3/4"',
-            conductors: [{ gauge: wireGauge, count: typeof raw.totalConductorCount === 'number' ? raw.totalConductorCount : 3 }],
-            lengthInches: lenFt * 12,
-          })
-        : null
+    const fill = isRigidRaceway
+      ? calculateConduitFill({
+          conduitType: racewayType,
+          tradeSize,
+          conductors: [
+            {
+              gauge: wireGauge,
+              count: typeof raw.totalConductorCount === 'number' ? raw.totalConductorCount : ccc + 1,
+            },
+          ],
+          lengthInches: rawLenIn > 0 ? rawLenIn : undefined,
+        })
+      : null
 
     const meta = (raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {}) as Record<string, unknown>
     const routingMode = typeof meta.routingMode === 'string' ? meta.routingMode : null
@@ -215,7 +230,11 @@ export default function ElectricalInspectorCard({ node }: { node?: AnyNode }) {
         <NodeViolationBanner findings={nodeFindings} onOpenAudit={openFullAudit} />
         {routingLabel && <Row label="Routing Mode" value={routingLabel} />}
         <Row label="Routed Length" value={`${lenFt} ft`} />
-        <Row label="Total Bends (358.26)" value={`${totalBendDegrees}° / 360°`} warn={totalBendDegrees > 360} />
+        {isRigidRaceway ? (
+          <Row label="Total Bends (358.26)" value={`${totalBendDegrees}° / 360°`} warn={totalBendDegrees > 360} />
+        ) : (
+          <Row label="Total Bends" value={`${totalBendDegrees}°`} />
+        )}
         <Row
           label="Derated Ampacity"
           value={
@@ -233,15 +252,30 @@ export default function ElectricalInspectorCard({ node }: { node?: AnyNode }) {
   }
 
   if (raw.type === 'electrical:transformer') {
-    const kva = typeof raw.kvaRating === 'number' ? raw.kvaRating : 75
-    const primV = typeof raw.primaryVoltage === 'number' ? raw.primaryVoltage : 480
-    const secV = typeof raw.secondaryVoltage === 'number' ? raw.secondaryVoltage : 208
+    const kva =
+      typeof raw.kvaRating === 'number' && Number.isFinite(raw.kvaRating) && raw.kvaRating >= 0
+        ? raw.kvaRating
+        : 75
+    const primV =
+      typeof raw.primaryVoltage === 'number' && Number.isFinite(raw.primaryVoltage) && raw.primaryVoltage > 0
+        ? raw.primaryVoltage
+        : 480
+    const secV =
+      typeof raw.secondaryVoltage === 'number' && Number.isFinite(raw.secondaryVoltage) && raw.secondaryVoltage > 0
+        ? raw.secondaryVoltage
+        : 208
     const tx = calculateTransformerSizing(kva, primV, secV)
     return (
       <div style={cardStyle}>
         <NodeViolationBanner findings={nodeFindings} onOpenAudit={openFullAudit} />
-        <Row label={`Primary (${primV}V 3Φ)`} value={`${tx.primaryFla}A FLA · ${tx.maxPrimaryOcpdAmps}A OCPD (#${tx.recommendedPrimaryCuGauge})`} />
-        <Row label={`Secondary (${secV}V 3Φ)`} value={`${tx.secondaryFla}A FLA · ${tx.maxSecondaryOcpdAmps}A OCPD (#${tx.recommendedSecondaryCuGauge})`} />
+        <Row
+          label={`Primary (${primV}V 3Φ)`}
+          value={`${tx.primaryFla}A FLA · ${tx.maxPrimaryOcpdAmps}A OCPD (${formatWireGauge(tx.recommendedPrimaryCuGauge)})`}
+        />
+        <Row
+          label={`Secondary (${secV}V 3Φ)`}
+          value={`${tx.secondaryFla}A FLA · ${tx.maxSecondaryOcpdAmps}A OCPD (${formatWireGauge(tx.recommendedSecondaryCuGauge)})`}
+        />
       </div>
     )
   }

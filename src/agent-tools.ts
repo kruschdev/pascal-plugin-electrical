@@ -39,11 +39,11 @@ export const electricalAgentTools: PluginAgentTools = {
         position: Vec3,
         rotation: z.number().default(0),
         occupancy: z.enum(['residential', 'commercial']).default('residential'),
-        voltageSystem: z.enum(['120/240V-1P', '120/208V-3P', '277/480V-3P']).default('120/240V-1P'),
+        voltageSystem: z.enum(['120/240V-1P', '120/208V-3P', '277/480V-3P']).optional(),
         busRatingAmps: z.number().min(60).max(4000).default(200),
-        mainBreakerAmps: z.number().min(60).max(4000).default(200),
+        mainBreakerAmps: z.number().min(60).max(4000).optional(),
         mainType: z.enum(['main-breaker', 'mlo']).default('main-breaker'),
-        spaces: z.number().int().min(4).max(84).default(40),
+        spaces: z.number().int().min(4).max(84).optional(),
         solarBackfeedAmps: z.number().min(0).max(400).default(0),
       },
       annotations: { destructiveHint: false, idempotentHint: false },
@@ -56,7 +56,7 @@ export const electricalAgentTools: PluginAgentTools = {
       runsIn: 'operation',
       input: {
         levelId: z.string().optional(),
-        name: z.string().default('TX-1 (75 kVA)'),
+        name: z.string().optional(),
         position: Vec3,
         rotation: z.number().default(0),
         kvaRating: z.number().min(15).max(1000).default(75),
@@ -76,7 +76,7 @@ export const electricalAgentTools: PluginAgentTools = {
       runsIn: 'operation',
       input: {
         levelId: z.string().optional(),
-        name: z.string().default('Receptacle'),
+        name: z.string().optional(),
         position: Vec3,
         rotation: z.number().default(0),
         deviceKind: z
@@ -168,7 +168,7 @@ export const electricalAgentTools: PluginAgentTools = {
             '250kcmil', '300kcmil', '350kcmil', '400kcmil', '500kcmil', '600kcmil', '750kcmil',
           ])
           .optional(),
-        preferredChaseY: z.number().min(0.2).max(6).default(2.55),
+        preferredChaseY: z.number().min(0.2).max(6).optional(),
         clearanceM: z.number().min(0.02).max(0.5).default(0.05),
         wallPlacement: z.enum(['in-wall', 'surface']).default('in-wall'),
         routingStrategy: z.enum(['auto', 'wall-only']).default('auto'),
@@ -238,7 +238,7 @@ export const electricalAgentTools: PluginAgentTools = {
           .enum(['hybrid', 'gfci-breakers', 'gfci-receptacles'])
           .default('hybrid'),
         racewayType: z.enum(['nm-b', 'mc', 'emt', 'pvc-40', 'rmc']).optional(),
-        preferredChaseY: z.number().min(0.4).max(6).default(2.55),
+        preferredChaseY: z.number().min(0.2).max(6).optional(),
         includeLighting: z.boolean().default(true),
         includeSmokeAlarms: z.boolean().optional(),
         includeWiring: z.boolean().default(true),

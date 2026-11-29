@@ -6,6 +6,7 @@
  *   Article 430.24 motors, 220.60 non-coincident HVAC, 1-phase & 3-phase (120/208V, 277/480V) service sizing.
  */
 
+import { OUTDOOR_PATTERN } from './audit'
 import {
   COMMERCIAL_LIGHTING_VA_PER_SQFT,
   type CommercialOccupancy,
@@ -21,6 +22,39 @@ import {
   round2,
 } from './tables'
 import { recommendWireGauge } from './sizing'
+
+const safeNonNeg = (v: number | undefined): number =>
+  typeof v === 'number' && Number.isFinite(v) ? Math.max(0, v) : 0
+
+function isValidVoltageSystem(v: unknown): v is VoltageSystem {
+  return v === '120/240V-1P' || v === '120/208V-3P' || v === '277/480V-3P'
+}
+
+const RANGE_COL_C_DEMAND_VA = [
+  8000, 11000, 14000, 17000, 20000, 21000, 22000, 23000, 24000, 25000,
+] as const
+
+function getMultiRangeColCDemandVa(count: number): number {
+  if (count <= 0) return 0
+  if (count <= RANGE_COL_C_DEMAND_VA.length) return RANGE_COL_C_DEMAND_VA[count - 1]!
+  // NEC Table 220.55 Col. C: 11–40 ranges = 15 kW + 1 kW per range; 41+ = 25 kW + 3/4 kW per range
+  if (count <= 40) return 15000 + count * 1000
+  return 25000 + Math.round(count * 750)
+}
+
+function getDryerDemandFactor(count: number): number {
+  if (count <= 4) return 1.0
+  if (count === 5) return 0.85
+  if (count === 6) return 0.75
+  if (count === 7) return 0.65
+  if (count === 8) return 0.6
+  if (count === 9) return 0.55
+  if (count === 10) return 0.5
+  if (count === 11) return 0.47
+  if (count <= 23) return (47 - (count - 11)) / 100
+  if (count <= 42) return (35 - 0.5 * (count - 23)) / 100
+  return 0.25
+}
 
 // ─── Residential NEC Article 220 ────────────────────────────────────────────
 
@@ -110,7 +144,7 @@ function calculateSingleRangeDemand(watts: number): { demanded: number; note: st
       note: 'NEC Table 220.55 Col. C (8.75-12 kW -> 8,000 VA)',
     }
   }
-  const extraKw = Math.ceil((Math.min(watts, 27000) - 12000) / 1000)
+  const extraKw = Math.ceil((watts - 12000) / 1000)
   return {
     demanded: Math.round(NEC_220_RESIDENTIAL.rangeColumnCMaxVa * (1 + 0.05 * extraKw)),
     note: `NEC Table 220.55 Note 1 (+5%/kW over 12 kW -> +${extraKw * 5}%)`,
@@ -122,7 +156,7 @@ export function calculateResidentialLoad(input: ResidentialLoadInput): Residenti
     throw new Error('squareFootage must be a positive finite number')
   }
   const smallApplianceCircuits = input.smallApplianceCircuits ?? 2
-  if (smallApplianceCircuits < 2) {
+  if (!Number.isInteger(smallApplianceCircuits) || smallApplianceCircuits < 2) {
     throw new Error('Minimum 2 small-appliance branch circuits required per NEC 220.52(A)')
   }
   const includeLaundry = input.includeLaundryCircuit ?? true
@@ -162,28 +196,73 @@ export function calculateResidentialLoad(input: ResidentialLoadInput): Residenti
     const fixedApplianceCount = appliances.filter((a) => classifyAppliance(a) === 'fixed').length
     const applyFixed75Pct = fixedApplianceCount >= 4
 
+    // NEC Table 220.55 Col. C multi-range aggregation (>= 8.75 kW) and Table 220.54 >4-dryer demand factor
+    const colCRangeWatts: number[] = []
+    let dryerCount = 0
     for (const app of appliances) {
       const cat = classifyAppliance(app)
-      let demanded = Math.max(0, app.watts)
+      const w = safeNonNeg(app.watts)
+      if (cat === 'range' && w >= 8750) colCRangeWatts.push(w)
+      if (cat === 'dryer') dryerCount++
+    }
+    const multiColCRangeCount = colCRangeWatts.length
+    let multiColCRangeShares: number[] | null = null
+    let multiColCRangeNote = ''
+    if (multiColCRangeCount > 1) {
+      const baseColC = getMultiRangeColCDemandVa(multiColCRangeCount)
+      const avgWatts =
+        colCRangeWatts.reduce((sum, w) => sum + Math.max(12000, w), 0) / multiColCRangeCount
+      const extraKw = avgWatts > 12000 ? Math.ceil((avgWatts - 12000) / 1000) : 0
+      const totalColCVa =
+        extraKw > 0 ? Math.round(baseColC * (1 + 0.05 * extraKw)) : baseColC
+      const perUnit = Math.floor(totalColCVa / multiColCRangeCount)
+      const rem = totalColCVa - perUnit * multiColCRangeCount
+      multiColCRangeShares = Array.from(
+        { length: multiColCRangeCount },
+        (_, idx) => perUnit + (idx < rem ? 1 : 0),
+      )
+      multiColCRangeNote =
+        extraKw > 0
+          ? `NEC Table 220.55 Col. C + Note 2 (${multiColCRangeCount} ranges -> ${totalColCVa} VA total, +${extraKw * 5}%)`
+          : `NEC Table 220.55 Col. C (${multiColCRangeCount} ranges -> ${totalColCVa} VA total)`
+    }
+    let colCRangeCursor = 0
+    const dryerDemandFactor = getDryerDemandFactor(dryerCount)
+
+    for (const app of appliances) {
+      const cat = classifyAppliance(app)
+      const watts = safeNonNeg(app.watts)
+      let demanded = watts
       let note: string | undefined
 
       if (cat === 'range') {
-        const rangeCalc = calculateSingleRangeDemand(demanded)
-        demanded = rangeCalc.demanded
-        note = rangeCalc.note
+        if (multiColCRangeShares !== null && watts >= 8750) {
+          demanded = multiColCRangeShares[colCRangeCursor++]!
+          note = multiColCRangeNote
+        } else {
+          const rangeCalc = calculateSingleRangeDemand(demanded)
+          demanded = rangeCalc.demanded
+          note = rangeCalc.note
+        }
       } else if (cat === 'dryer') {
-        if (demanded < NEC_220_RESIDENTIAL.dryerMinVa) {
+        const minApplied = demanded < NEC_220_RESIDENTIAL.dryerMinVa
+        if (minApplied) {
           demanded = NEC_220_RESIDENTIAL.dryerMinVa
+        }
+        if (dryerCount >= 5) {
+          demanded = Math.round(demanded * dryerDemandFactor)
+          note = `NEC Table 220.54: ${Math.round(dryerDemandFactor * 100)}% demand factor (${dryerCount} dryers)`
+        } else if (minApplied) {
           note = 'Minimum 5,000 VA per NEC Table 220.54'
         }
       } else if (cat === 'evse') {
-        const scaled = Math.round(demanded * NEC_220_RESIDENTIAL.evseContinuousFactor)
+        const scaled = Math.max(7200, Math.round(watts * NEC_220_RESIDENTIAL.evseContinuousFactor))
         evseLoadVa += scaled
         applianceDetails.push({
           name: app.name,
-          ratedVa: app.watts,
+          ratedVa: watts,
           demandedVa: scaled,
-          note: '125% continuous EVSE load per NEC 625.41 / 220.57',
+          note: '125% continuous EVSE load (min 7,200 VA) per NEC 625.41 / 220.57',
         })
         continue
       } else if (cat === 'fixed' && applyFixed75Pct) {
@@ -194,13 +273,13 @@ export function calculateResidentialLoad(input: ResidentialLoadInput): Residenti
       if (cat === 'hvac-heating') heatingTotalVa += demanded
       if (cat === 'hvac-cooling' || cat === 'heat-pump') coolingTotalVa += demanded
       // NEC 220.50 / 430.24: +25% of largest motor nameplate rating
-      const motorNameplate = Math.max(0, app.watts)
+      const motorNameplate = watts
       if ((app.isMotor || cat === 'heat-pump') && motorNameplate > largestMotorVa) {
         largestMotorVa = motorNameplate
       }
 
       applianceTotalVa += demanded
-      applianceDetails.push({ name: app.name, ratedVa: app.watts, demandedVa: demanded, note })
+      applianceDetails.push({ name: app.name, ratedVa: watts, demandedVa: demanded, note })
     }
 
     motorAdderVa = Math.round(largestMotorVa * NEC_220_RESIDENTIAL.largestMotorAdderFactor)
@@ -220,7 +299,7 @@ export function calculateResidentialLoad(input: ResidentialLoadInput): Residenti
 
     for (const app of appliances) {
       const cat = classifyAppliance(app)
-      const watts = Math.max(0, app.watts)
+      const watts = safeNonNeg(app.watts)
       if (cat === 'hvac-heating') {
         heatingTotalVa += watts
         const isCentral = /furnace|central|boiler/i.test(app.name)
@@ -254,13 +333,13 @@ export function calculateResidentialLoad(input: ResidentialLoadInput): Residenti
           note: 'NEC 220.82(C)(1) 100% A/C load',
         })
       } else if (cat === 'evse') {
-        const scaled = Math.round(watts * NEC_220_RESIDENTIAL.evseContinuousFactor)
+        const scaled = Math.max(7200, Math.round(watts * NEC_220_RESIDENTIAL.evseContinuousFactor))
         evseLoadVa += scaled
         applianceDetails.push({
           name: app.name,
           ratedVa: watts,
           demandedVa: scaled,
-          note: '125% continuous EVSE load per NEC 625.41',
+          note: '125% continuous EVSE load (min 7,200 VA) per NEC 625.41 / 220.57',
         })
       } else {
         generalAndAppliances += watts
@@ -273,12 +352,10 @@ export function calculateResidentialLoad(input: ResidentialLoadInput): Residenti
     const over10k = Math.max(0, generalAndAppliances - NEC_220_RESIDENTIAL.optionalFirstTierVa)
     demandedGeneralVa = first10k + Math.round(over10k * NEC_220_RESIDENTIAL.optionalRemainderFactor)
 
-    const coolingOrHpDemand = Math.max(coolingTotalVa, heatPumpTotalVa)
-    const hvacDemand = Math.max(coolingOrHpDemand, heatingDemand)
-    hvacOmitVa =
-      coolingOrHpDemand > 0 && heatingDemand > 0
-        ? Math.min(coolingOrHpDemand, heatingDemand)
-        : 0
+    // NEC 220.82(C)(3): heat pump compressor + supplemental electric strip heat when both present
+    const hpPlusStripDemand = heatPumpTotalVa > 0 ? heatPumpTotalVa + heatingDemand : 0
+    const hvacDemand = Math.max(coolingTotalVa, hpPlusStripDemand, heatingDemand)
+    hvacOmitVa = Math.max(0, coolingTotalVa + heatPumpTotalVa + heatingDemand - hvacDemand)
     totalDemandVa = demandedGeneralVa + hvacDemand + evseLoadVa
   }
 
@@ -293,16 +370,27 @@ export function calculateResidentialLoad(input: ResidentialLoadInput): Residenti
   const recommendedConduit = resSpec?.conduit ?? '3"'
 
   let solarBusbarCheck: ResidentialLoadResult['solarBusbarCheck']
-  if (input.solarBackfeedAmps !== undefined && input.solarBackfeedAmps > 0) {
-    const bus = input.panelBusRatingAmps ?? minimumServiceAmps
-    const main = input.mainBreakerAmps ?? minimumServiceAmps
+  const proposedSolar = safeNonNeg(input.solarBackfeedAmps)
+  if (proposedSolar > 0) {
+    const bus =
+      typeof input.panelBusRatingAmps === 'number' &&
+      Number.isFinite(input.panelBusRatingAmps) &&
+      input.panelBusRatingAmps > 0
+        ? input.panelBusRatingAmps
+        : minimumServiceAmps
+    const main =
+      typeof input.mainBreakerAmps === 'number' &&
+      Number.isFinite(input.mainBreakerAmps) &&
+      input.mainBreakerAmps >= 0
+        ? input.mainBreakerAmps
+        : minimumServiceAmps
     const maxAllowed = round2(bus * NEC_220_RESIDENTIAL.solarBusbarRuleFactor - main)
     solarBusbarCheck = {
       busRatingAmps: bus,
       mainBreakerAmps: main,
       maxAllowedSolarBackfeedAmps: Math.max(0, maxAllowed),
-      proposedSolarBackfeedAmps: input.solarBackfeedAmps,
-      compliant: input.solarBackfeedAmps <= maxAllowed,
+      proposedSolarBackfeedAmps: proposedSolar,
+      compliant: proposedSolar <= maxAllowed,
       codeRef: 'NEC 705.12(B)(3)(2)',
     }
   }
@@ -375,6 +463,9 @@ export function calculateCommercialLoad(input: CommercialLoadInput): CommercialL
     throw new Error('squareFootage must be a positive finite number')
   }
   const occSpec = COMMERCIAL_LIGHTING_VA_PER_SQFT[input.buildingType]
+  if (!occSpec) {
+    throw new Error(`Unsupported commercial buildingType: ${String(input.buildingType)}`)
+  }
   const voltageSystem: VoltageSystem = input.voltageSystem ?? '120/208V-3P'
   const continuousLighting = input.continuousLighting ?? true
 
@@ -383,19 +474,19 @@ export function calculateCommercialLoad(input: CommercialLoadInput): CommercialL
   const lightingDemandVa = continuousLighting ? Math.round(lightingBaseVa * 1.25) : lightingBaseVa
 
   // NEC 220.14(I) (180 VA per receptacle yoke) + Table 220.44 (first 10 kVA @ 100%, remainder @ 50%)
-  const receptacleRawVa = Math.max(0, input.receptacleCount ?? 0) * 180
+  const receptacleRawVa = safeNonNeg(input.receptacleCount) * 180
   const receptacleDemandVa =
     receptacleRawVa <= 10000
       ? receptacleRawVa
       : 10000 + Math.round((receptacleRawVa - 10000) * 0.5)
 
   // NEC 220.14(F) signs (min 1200 VA continuous) & 220.14(G) show windows (200 VA/ft)
-  const signVa = Math.round(Math.max(0, input.signCircuits ?? 0) * 1200 * 1.25)
-  const showWindowVa = Math.round(Math.max(0, input.showWindowFeet ?? 0) * 200 * 1.25)
+  const signVa = Math.round(safeNonNeg(input.signCircuits) * 1200 * 1.25)
+  const showWindowVa = Math.round(safeNonNeg(input.showWindowFeet) * 200 * 1.25)
 
   // NEC 220.60 non-coincident HVAC
-  const heat = Math.max(0, input.hvacHeatingVa ?? 0)
-  const cool = Math.max(0, input.hvacCoolingVa ?? 0)
+  const heat = safeNonNeg(input.hvacHeatingVa)
+  const cool = safeNonNeg(input.hvacCoolingVa)
   const hvacDemandVa = Math.max(heat, cool)
   const hvacOmitVa = Math.min(heat, cool)
 
@@ -404,7 +495,7 @@ export function calculateCommercialLoad(input: CommercialLoadInput): CommercialL
   let motorTotalVa = 0
   let largestMotorVa = 0
   for (const m of motors) {
-    const va = Math.max(0, m.va)
+    const va = safeNonNeg(m.va)
     motorTotalVa += va
     if (va > largestMotorVa) largestMotorVa = va
   }
@@ -412,7 +503,7 @@ export function calculateCommercialLoad(input: CommercialLoadInput): CommercialL
 
   // Dedicated / special loads (kitchen equipment, EVSE, server racks, etc.)
   const dedicatedTotalVa = (input.dedicatedLoads ?? []).reduce((sum, item) => {
-    const va = Math.max(0, item.va)
+    const va = safeNonNeg(item.va)
     return sum + Math.round(item.continuous ? va * 1.25 : va)
   }, 0)
 
@@ -481,9 +572,6 @@ export function polygonAreaSqM(polygon: ReadonlyArray<readonly [number, number]>
   return Math.abs(sum) / 2
 }
 
-const OUTDOOR_ZONE_PATTERN =
-  /(outdoor|patio|deck|porch|balcony|rooftop|exterior|yard|terrace|terrasse|balcon|jardin|\bpool\b|swimming|piscine|\bspawn\b|\blawn\b|\bgarden\b|\bdriveway\b|\bfountain\b|\bcourtyard\b|\bstreet\b|\broad\b|\bpark\b|\blot\b|\bfield\b)/i
-
 /** Derive conditioned floor area (sq ft) from Pascal `zone` nodes (excluding outdoor/porch/balcony zones per NEC 220.14(J)). */
 export function estimateSceneFloorAreaSqFt(nodes: Readonly<Record<string, SceneNodeLike>>): number {
   let totalSqM = 0
@@ -491,7 +579,7 @@ export function estimateSceneFloorAreaSqFt(nodes: Readonly<Record<string, SceneN
     if (node.type !== 'zone') continue
     const category = typeof node.category === 'string' ? node.category : ''
     const name = typeof node.name === 'string' ? node.name : ''
-    if (OUTDOOR_ZONE_PATTERN.test(`${category} ${name}`)) {
+    if (OUTDOOR_PATTERN.test(`${category} ${name}`)) {
       continue
     }
     const poly = node.polygon
@@ -522,6 +610,7 @@ export function calculateSceneLoad(
   const allNodes = Object.values(nodes)
   const panels = allNodes.filter((n) => n.type === 'electrical:panel')
   const devices = allNodes.filter((n) => n.type === 'electrical:device')
+  const primaryPanel = panels.find((p) => !p.fedFromPanelId && p.mainType !== 'mlo') ?? panels[0]
 
   const inferredOccupancy: 'residential' | 'commercial' =
     options.occupancy ??
@@ -532,16 +621,15 @@ export function calculateSceneLoad(
     detectedSqFt > 0 ? detectedSqFt : (options.fallbackSquareFootage ?? 2000)
 
   if (inferredOccupancy === 'commercial') {
-    const primaryPanel = panels[0]
     const voltageSystem: VoltageSystem =
       options.voltageSystem ??
-      (typeof primaryPanel?.voltageSystem === 'string'
-        ? (primaryPanel.voltageSystem as VoltageSystem)
+      (isValidVoltageSystem(primaryPanel?.voltageSystem)
+        ? primaryPanel.voltageSystem
         : '120/208V-3P')
 
     const hasMepLoad = (d: SceneNodeLike): boolean => {
       const meta = d.metadata as { mepSourceNodeId?: string } | undefined
-      const loadVa = typeof d.loadVa === 'number' ? d.loadVa : 0
+      const loadVa = safeNonNeg(typeof d.loadVa === 'number' ? d.loadVa : undefined)
       return typeof meta?.mepSourceNodeId === 'string' && loadVa > 0
     }
     const receptacles = devices.filter(
@@ -566,7 +654,7 @@ export function calculateSceneLoad(
     for (const d of devices) {
       const cat = hvacCategoryOf(d)
       if (!cat) continue
-      const va = typeof d.loadVa === 'number' ? Math.max(0, d.loadVa) : 0
+      const va = safeNonNeg(typeof d.loadVa === 'number' ? d.loadVa : undefined)
       if (cat === 'hvac-heating') hvacHeatingVa += va
       else hvacCoolingVa += va
     }
@@ -574,13 +662,20 @@ export function calculateSceneLoad(
       .filter((d) => !hvacCategoryOf(d) && (d.deviceKind === 'motor-load' || d.deviceKind === 'vfd' || d.isMotor === true))
       .map((d) => ({
         name: (typeof d.name === 'string' && d.name) || d.id,
-        va: typeof d.loadVa === 'number' ? d.loadVa : d.deviceKind === 'vfd' ? 12000 : 1500,
+        va:
+          typeof d.loadVa === 'number' && Number.isFinite(d.loadVa)
+            ? d.loadVa
+            : d.deviceKind === 'vfd'
+              ? 12000
+              : 1500,
       }))
     const dedicatedLoads = devices
       .filter(
         (d) =>
           !hvacCategoryOf(d) &&
           d.isMotor !== true &&
+          d.deviceKind !== 'motor-load' &&
+          d.deviceKind !== 'vfd' &&
           (d.deviceKind === 'dedicated-240v' ||
             d.deviceKind === 'evse' ||
             d.deviceKind === 'exit-sign' ||
@@ -589,7 +684,12 @@ export function calculateSceneLoad(
       )
       .map((d) => ({
         name: (typeof d.name === 'string' && d.name) || d.id,
-        va: typeof d.loadVa === 'number' ? d.loadVa : d.deviceKind === 'battery-ess' ? 11500 : 0,
+        va:
+          typeof d.loadVa === 'number' && Number.isFinite(d.loadVa)
+            ? d.loadVa
+            : d.deviceKind === 'battery-ess'
+              ? 11500
+              : 0,
         continuous:
           d.continuous === true ||
           d.deviceKind === 'evse' ||
@@ -615,10 +715,13 @@ export function calculateSceneLoad(
   let inferredSolarBackfeedAmps = 0
   for (const d of devices) {
     const kind = typeof d.deviceKind === 'string' ? d.deviceKind : ''
-    const loadVa = typeof d.loadVa === 'number' ? d.loadVa : 0
+    const loadVa = safeNonNeg(typeof d.loadVa === 'number' ? d.loadVa : undefined)
     const meta = d.metadata as { loadCategory?: string; mepSourceNodeId?: string } | undefined
     if (kind === 'solar-inverter') {
-      const bAmps = typeof d.breakerAmps === 'number' && d.breakerAmps > 0 ? d.breakerAmps : 40
+      const bAmps =
+        typeof d.breakerAmps === 'number' && Number.isFinite(d.breakerAmps) && d.breakerAmps > 0
+          ? d.breakerAmps
+          : 40
       inferredSolarBackfeedAmps += bAmps
       continue
     }
@@ -669,14 +772,19 @@ export function calculateSceneLoad(
     }
   }
 
-  const primaryPanel = panels[0]
   const panelSolarBackfeed =
-    typeof primaryPanel?.solarBackfeedAmps === 'number' ? primaryPanel.solarBackfeedAmps : 0
+    typeof primaryPanel?.solarBackfeedAmps === 'number' && Number.isFinite(primaryPanel.solarBackfeedAmps)
+      ? primaryPanel.solarBackfeedAmps
+      : 0
   const solarBackfeedAmps = panelSolarBackfeed > 0 ? panelSolarBackfeed : inferredSolarBackfeedAmps
   const busRatingAmps =
-    typeof primaryPanel?.busRatingAmps === 'number' ? primaryPanel.busRatingAmps : undefined
+    typeof primaryPanel?.busRatingAmps === 'number' && Number.isFinite(primaryPanel.busRatingAmps)
+      ? primaryPanel.busRatingAmps
+      : undefined
   const mainBreakerAmps =
-    typeof primaryPanel?.mainBreakerAmps === 'number' ? primaryPanel.mainBreakerAmps : undefined
+    typeof primaryPanel?.mainBreakerAmps === 'number' && Number.isFinite(primaryPanel.mainBreakerAmps)
+      ? primaryPanel.mainBreakerAmps
+      : undefined
 
   return calculateResidentialLoad({
     squareFootage,

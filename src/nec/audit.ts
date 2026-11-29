@@ -1043,6 +1043,17 @@ export function auditSceneElectrical(
         suggestedFix: `Increase ${panelName} spaces or move circuit ${over.circuitNumber} to a lower available slot.`,
       })
     }
+    if (schedule.mainType === 'main-breaker' && schedule.mainBreakerAmps > schedule.busRatingAmps) {
+      push({
+        severity: 'error',
+        codeRef: 'NEC 408.36',
+        category: 'panel-load',
+        title: `Main breaker (${schedule.mainBreakerAmps}A) exceeds ${panelName} bus rating (${schedule.busRatingAmps}A)`,
+        message: `${panelName} has a ${schedule.mainBreakerAmps}A main breaker protecting a ${schedule.busRatingAmps}A busbar; panelboard overcurrent protection shall not exceed the panelboard rating (NEC 408.36).`,
+        nodeIds: [panel.id],
+        suggestedFix: `Reduce ${panelName} mainBreakerAmps to <= ${schedule.busRatingAmps}A or upgrade busRatingAmps to >= ${schedule.mainBreakerAmps}A.`,
+      })
+    }
     if (schedule.utilizationPct > 100) {
       push({
         severity: 'error',
@@ -1762,9 +1773,12 @@ export function auditSceneElectrical(
     if (
       typeof dev.panelId === 'string' &&
       typeof dev.circuitNumber === 'number' &&
-      typeof dev.breakerAmps === 'number'
+      Number.isFinite(dev.circuitNumber) &&
+      dev.circuitNumber >= 1 &&
+      typeof dev.breakerAmps === 'number' &&
+      Number.isFinite(dev.breakerAmps)
     ) {
-      const k = `${dev.panelId}:${dev.circuitNumber}`
+      const k = `${dev.panelId}:${Math.floor(dev.circuitNumber)}`
       const cur = maxBreakerByPanelCkt.get(k)
       if (!cur || dev.breakerAmps > cur.amps) {
         maxBreakerByPanelCkt.set(k, { amps: dev.breakerAmps, devId: dev.id })
@@ -1896,24 +1910,29 @@ export function auditSceneElectrical(
     const continuousLoad = run.continuous === true
 
     let connectedBreakerAmps: number | undefined =
-      typeof run.breakerAmps === 'number' ? run.breakerAmps : undefined
+      typeof run.breakerAmps === 'number' && Number.isFinite(run.breakerAmps)
+        ? run.breakerAmps
+        : undefined
     let connectedDevId: string | undefined
-    if (connectedBreakerAmps === undefined && typeof run.targetDeviceId === 'string') {
-      const target = nodes[run.targetDeviceId]
-      if (target && typeof target.breakerAmps === 'number') {
-        connectedBreakerAmps = target.breakerAmps
-        connectedDevId = target.id
+    if (connectedBreakerAmps === undefined) {
+      if (typeof run.targetDeviceId === 'string') {
+        const target = nodes[run.targetDeviceId]
+        if (target && typeof target.breakerAmps === 'number' && Number.isFinite(target.breakerAmps)) {
+          connectedBreakerAmps = target.breakerAmps
+          connectedDevId = target.id
+        }
       }
-    }
-    if (
-      connectedBreakerAmps === undefined &&
-      typeof run.panelId === 'string' &&
-      typeof run.circuitNumber === 'number'
-    ) {
-      const entry = maxBreakerByPanelCkt.get(`${run.panelId}:${run.circuitNumber}`)
-      if (entry) {
-        connectedBreakerAmps = entry.amps
-        connectedDevId = entry.devId
+      if (
+        typeof run.panelId === 'string' &&
+        typeof run.circuitNumber === 'number' &&
+        Number.isFinite(run.circuitNumber) &&
+        run.circuitNumber >= 1
+      ) {
+        const entry = maxBreakerByPanelCkt.get(`${run.panelId}:${Math.floor(run.circuitNumber)}`)
+        if (entry && (connectedBreakerAmps === undefined || entry.amps > connectedBreakerAmps)) {
+          connectedBreakerAmps = entry.amps
+          connectedDevId = entry.devId
+        }
       }
     }
 

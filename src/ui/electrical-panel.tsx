@@ -14,6 +14,7 @@ import { auditSceneElectrical } from '../nec/audit'
 import { type BonesIngestionMode, findNextWallPlacement, type ProtectionMode } from '../nec/autopopulate'
 import { extractBonesSchematic, summarizePendingBonesImport } from '../nec/framing-interop'
 import type { SceneNodeLike } from '../nec/load-calc'
+import { findNextFreePanelCircuit } from '../nec/panel-schedule'
 import {
   belongsToLevel,
   detectRunTradeClashes,
@@ -25,7 +26,12 @@ import {
   type Vec3,
 } from '../nec/routing'
 import type { ElectricalDeviceKind } from '../nodes/device'
-import type { RacewayType, WireGauge } from '../nec/tables'
+import {
+  CONDUIT_OUTER_DIAMETER_M,
+  type ConduitTradeSize,
+  type RacewayType,
+  type WireGauge,
+} from '../nec/tables'
 import { ELECTRICAL_SCHEDULE_VIEW_ID } from '../render'
 import { useElectricalUi } from './store'
 
@@ -109,6 +115,7 @@ export default function ElectricalRailPanel() {
   const createNode = useScene((s) => s.createNode)
   const updateNode = useScene((s) => s.updateNode)
   const selectedLevelId = useViewer((s) => s.selection.levelId)
+  const viewerZoneId = useViewer((s) => s.selection.zoneId)
   const selectedIds = useViewer((s) => s.selection.selectedIds)
   const wallMode = useViewer((s) => s.wallMode)
   const setWallMode = useViewer((s) => s.setWallMode)
@@ -258,7 +265,9 @@ export default function ElectricalRailPanel() {
           ? catalogSpec.loadVa
           : 180
     const selectedZoneId =
-      selectedIds.find((sid) => record[sid]?.type === 'zone') ?? null
+      (viewerZoneId && record[viewerZoneId]?.type === 'zone' ? viewerZoneId : null) ??
+      selectedIds.find((sid) => record[sid]?.type === 'zone') ??
+      null
     const placement = findNextWallPlacement(record, levelId, {
       deviceKind,
       preferredZoneId: selectedZoneId,
@@ -434,22 +443,10 @@ export default function ElectricalRailPanel() {
             ? { crawlSpaceY: prevMeta.crawlSpaceY }
             : {}),
         }
-        const CONDUIT_OUTER_RADIUS_M: Record<string, number> = {
-          '1/2"': 0.009,
-          '3/4"': 0.012,
-          '1"': 0.015,
-          '1-1/4"': 0.019,
-          '1-1/2"': 0.022,
-          '2"': 0.028,
-          '2-1/2"': 0.036,
-          '3"': 0.044,
-          '3-1/2"': 0.051,
-          '4"': 0.057,
-        }
-        const runConduitRadiusM =
-          typeof run.tradeSize === 'string' && run.tradeSize in CONDUIT_OUTER_RADIUS_M
-            ? CONDUIT_OUTER_RADIUS_M[run.tradeSize]!
-            : 0.015
+        const runConduitRadiusM = Math.max(
+          0.015,
+          (CONDUIT_OUTER_DIAMETER_M[run.tradeSize as ConduitTradeSize] ?? 0.03) / 2,
+        )
         const existingClashes = detectRunTradeClashes(path, runObstacles, 0.05, runConduitRadiusM)
         const res = routeElectricalRun(path[0]!, path[path.length - 1]!, runObstacles, {
           preferredChaseY: runChaseY,
@@ -484,13 +481,30 @@ export default function ElectricalRailPanel() {
       for (const dev of levelDevices) {
         if (routedDevices.has(dev.id)) continue
         const assignedPanel =
-          typeof dev.panelId === 'string' && dev.panelId ? record[dev.panelId] : undefined
+          typeof dev.panelId === 'string' && dev.panelId && record[dev.panelId]?.type === 'electrical:panel'
+            ? record[dev.panelId]
+            : undefined
         if (assignedPanel && !belongsToLevel(record, assignedPanel, levelId)) {
           skippedCount += 1
           continue
         }
         const pid = assignedPanel?.id ?? primaryPanel.id
         try {
+          if (!assignedPanel) {
+            const needsCircuit = !(typeof dev.circuitNumber === 'number' && dev.circuitNumber >= 1)
+            const devPoles: 1 | 2 | 3 = dev.poles === 3 ? 3 : dev.poles === 2 ? 2 : 1
+            const liveRecord = useScene.getState().nodes as unknown as Readonly<
+              Record<string, SceneNodeLike>
+            >
+            const liveDevs = Object.values(liveRecord).filter((n) => n.type === 'electrical:device')
+            const nextCkt = needsCircuit
+              ? findNextFreePanelCircuit(primaryPanel, liveDevs, devPoles)
+              : undefined
+            updateNode(
+              dev.id as never,
+              { panelId: pid, ...(needsCircuit ? { circuitNumber: nextCkt } : {}) } as Partial<AnyNode>,
+            )
+          }
           const liveNodes = useScene.getState().nodes
           const outcome = electricalAgentOperations.electrical_route_circuit(
             liveNodes,
