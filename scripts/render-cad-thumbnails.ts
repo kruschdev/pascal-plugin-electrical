@@ -214,14 +214,15 @@ const server = Bun.serve({
 })
 
 const outSheet = path.join(rootDir, 'assets', 'cad-material-catalog.png')
-const chromeBin = process.env.CHROME_BIN || '/usr/bin/google-chrome'
+const chromeBin = process.env.CHROME_BIN ?? '/usr/bin/google-chrome'
+const angleBackend = process.env.CHROME_ANGLE ?? 'gl-egl'
 const chromeArgs = [
   chromeBin,
   '--headless=new',
   '--no-sandbox',
   '--disable-gpu-sandbox',
   '--use-gl=angle',
-  '--use-angle=swiftshader',
+  `--use-angle=${angleBackend}`,
   '--enable-webgl',
   '--ignore-gpu-blocklist',
   '--virtual-time-budget=35000',
@@ -230,21 +231,29 @@ const chromeArgs = [
   `http://127.0.0.1:${server.port}/`,
 ]
 
-const proc = Bun.spawn(chromeArgs, {
-  stdout: 'ignore',
-  stderr: 'pipe',
-})
-const exitCode = await proc.exited
-const stderrText = await new Response(proc.stderr).text()
+let proc: Bun.Subprocess<'ignore', 'ignore', 'pipe'> | null = null
+let exitCode = 1
+let stderrText = ''
+try {
+  proc = Bun.spawn(chromeArgs, {
+    stdout: 'ignore',
+    stderr: 'pipe',
+  })
+  exitCode = await proc.exited
+  stderrText = await new Response(proc.stderr).text()
+  if (doneReceived) {
+    await donePromise
+  }
+} finally {
+  try {
+    proc?.kill('SIGKILL')
+  } catch {}
+  server.stop(true)
+}
 
-server.stop(true)
 if (exitCode !== 0 || !fs.existsSync(outSheet)) {
   console.error('Chrome render failed:', stderrText)
   process.exit(1)
-}
-
-if (doneReceived) {
-  await donePromise
 }
 if (savedCount !== catalog.items.length) {
   throw new Error(

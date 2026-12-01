@@ -105,6 +105,9 @@ export const DRESSED_STUD_HALF_M = DRESSED_STUD_THICKNESS_M / 2
 const INCH_TO_M = 0.0254
 const EPS = 1e-4
 
+const framingContextCache = new WeakMap<object, Map<string, BonesFramingContext>>()
+const bonesSchematicCache = new WeakMap<object, Map<string, BonesSchematicSnapshot>>()
+
 /**
  * Extract framing stud spacing, per-wall overrides, and any authoritative `bones:service`
  * electric panel point from Pascal's scene graph.
@@ -113,6 +116,11 @@ export function extractBonesFramingContext(
   nodes: Readonly<Record<string, SceneNodeLike>>,
   levelId: string | null = null,
 ): BonesFramingContext {
+  const cacheKey = levelId ?? '__null__'
+  const levelMap = framingContextCache.get(nodes as object)
+  const cached = levelMap?.get(cacheKey)
+  if (cached) return cached
+
   const all = Object.values(nodes)
   // Priority #1: Dedicated `@kruschdev/pascal-plugin-structural` (`structural:assembly`) takes precedence over `bones:framing`.
   const structuralNode = all.find(
@@ -128,17 +136,15 @@ export function extractBonesFramingContext(
       ? 'bones'
       : 'default'
 
+  const spacingRaw = structuralNode?.studSpacingIn ?? bonesNode?.studSpacingIn
   const defaultSpacingIn: 12 | 16 | 24 =
-    framingNode?.studSpacingIn === 12
-      ? 12
-      : framingNode?.studSpacingIn === 24
-        ? 24
-        : 16
-  const framingSystem: 'lumber' | 'lgs' = framingNode?.framingSystem === 'lgs' ? 'lgs' : 'lumber'
+    spacingRaw === 12 ? 12 : spacingRaw === 24 ? 24 : 16
+  const systemRaw = structuralNode?.framingSystem ?? bonesNode?.framingSystem
+  const framingSystem: 'lumber' | 'lgs' = systemRaw === 'lgs' ? 'lgs' : 'lumber'
   const wallRules = new Map<string, BonesWallRule>()
 
-  const rawOverrides = framingNode?.wallOverrides
-  if (rawOverrides && typeof rawOverrides === 'object' && !Array.isArray(rawOverrides)) {
+  const applyWallOverrides = (rawOverrides: unknown) => {
+    if (!rawOverrides || typeof rawOverrides !== 'object' || Array.isArray(rawOverrides)) return
     for (const [wallId, raw] of Object.entries(rawOverrides as Record<string, unknown>)) {
       if (typeof raw === 'string') {
         if (raw === 'framed' || raw === 'lgs' || raw === 'cmu' || raw === 'skip') {
@@ -158,26 +164,35 @@ export function extractBonesFramingContext(
       } else if (raw && typeof raw === 'object') {
         const rec = raw as Record<string, unknown>
         const cRaw = rec.construction
+        const prev = wallRules.get(wallId)
         const construction: BonesWallConstruction =
           cRaw === 'framed' || cRaw === 'lgs' || cRaw === 'cmu' || cRaw === 'skip'
             ? cRaw
             : cRaw === 'wood-framed' || cRaw === 'shear-wall'
               ? 'framed'
-              : framingSystem === 'lgs'
-                ? 'lgs'
-                : 'framed'
+              : prev?.construction ?? (framingSystem === 'lgs' ? 'lgs' : 'framed')
         const rawSpacing = rec.studSpacingIn ?? rec.spacingIn
         const spacingIn: 12 | 16 | 24 =
-          rawSpacing === 12 ? 12 : rawSpacing === 24 ? 24 : rawSpacing === 16 ? 16 : defaultSpacingIn
+          rawSpacing === 12
+            ? 12
+            : rawSpacing === 24
+              ? 24
+              : rawSpacing === 16
+                ? 16
+                : (prev?.spacingIn ?? defaultSpacingIn)
         wallRules.set(wallId, {
           construction,
           spacingIn,
           studThicknessM: DRESSED_STUD_THICKNESS_M,
-          isShearWall: Boolean(rec.isShearWall || cRaw === 'shear-wall'),
+          isShearWall: Boolean(rec.isShearWall || cRaw === 'shear-wall' || prev?.isShearWall),
         })
       }
     }
   }
+
+  // Layer base `bones:framing.wallOverrides` first, then let `structural:assembly.wallOverrides` override per wall
+  applyWallOverrides(bonesNode?.wallOverrides)
+  applyWallOverrides(structuralNode?.wallOverrides)
 
   let servicePanel: BonesServicePanelAnchor | null = null
   const panelSvc = all.find(
@@ -200,7 +215,7 @@ export function extractBonesFramingContext(
     }
   }
 
-  return {
+  const result: BonesFramingContext = {
     present: Boolean(framingNode),
     source,
     defaultSpacingIn,
@@ -208,6 +223,13 @@ export function extractBonesFramingContext(
     wallRules,
     servicePanel,
   }
+  let map = levelMap
+  if (!map) {
+    map = new Map<string, BonesFramingContext>()
+    framingContextCache.set(nodes as object, map)
+  }
+  map.set(cacheKey, result)
+  return result
 }
 
 const VALID_BONES_DEVICE_KINDS: ReadonlySet<string> = new Set([
@@ -267,6 +289,11 @@ export function extractBonesSchematic(
   nodes: Readonly<Record<string, SceneNodeLike>>,
   levelId: string | null = null,
 ): BonesSchematicSnapshot {
+  const cacheKey = levelId ?? '__null__'
+  const levelMap = bonesSchematicCache.get(nodes as object)
+  const cached = levelMap?.get(cacheKey)
+  if (cached) return cached
+
   const framing = extractBonesFramingContext(nodes, levelId)
   const all = Object.values(nodes)
   const devices: BonesDeviceAnchor[] = []
@@ -348,13 +375,20 @@ export function extractBonesSchematic(
   }
 
   const hasElectricalService = services.some((s) => ELECTRICAL_BONES_SERVICES.has(s.serviceType))
-  return {
+  const snapshot: BonesSchematicSnapshot = {
     framing,
     devices,
     services,
     hasElectricalSchematic: devices.length > 0 || hasElectricalService,
     userMovedDeviceCount,
   }
+  let map = levelMap
+  if (!map) {
+    map = new Map<string, BonesSchematicSnapshot>()
+    bonesSchematicCache.set(nodes as object, map)
+  }
+  map.set(cacheKey, snapshot)
+  return snapshot
 }
 
 export type PendingBonesImportSummary = {

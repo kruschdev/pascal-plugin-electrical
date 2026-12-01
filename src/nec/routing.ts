@@ -72,6 +72,7 @@ import {
   METERS_TO_FEET,
   type RacewayType,
   type WireGauge,
+  formatWireGauge,
   round2,
 } from './tables'
 
@@ -5336,10 +5337,10 @@ function routeElectricalRunCore(
           const smallGaugeForJoists = ['14', '12', '10', '8'].includes(wireGauge)
           bestNecNotes = smallGaugeForJoists
             ? [
-                `NEC 334.15(C) / 300.4(A)(1): Vertical stud drop through sole plate into crawl space; #${wireGauge} ${racewayType.toUpperCase()} must run through bored floor joists (>= 1.25" from edge) or on running boards (not stapled to lower joist edges).`,
+                `NEC 334.15(C) / 300.4(A)(1): Vertical stud drop through sole plate into crawl space; ${formatWireGauge(wireGauge)} ${racewayType.toUpperCase()} must run through bored floor joists (>= 1.25" from edge) or on running boards (not stapled to lower joist edges).`,
               ]
             : [
-                `NEC 334.15(C): #${wireGauge} ${racewayType.toUpperCase()} permitted through bored floor joists or fastened across lower edges of joists in dry crawl space.`,
+                `NEC 334.15(C): ${formatWireGauge(wireGauge)} ${racewayType.toUpperCase()} permitted through bored floor joists or fastened across lower edges of joists in dry crawl space.`,
               ]
         }
       }
@@ -5410,10 +5411,10 @@ function routeElectricalRunCore(
             const smallGaugeForJoists = ['14', '12', '10', '8'].includes(wireGauge)
             bestNecNotes = smallGaugeForJoists
               ? [
-                  `NEC 334.15(C) / 300.4(A)(1): Vertical stud drop through sole plate into crawl space; #${wireGauge} ${racewayType.toUpperCase()} must run through bored floor joists (>= 1.25" from edge) or on running boards (not stapled to lower joist edges).`,
+                  `NEC 334.15(C) / 300.4(A)(1): Vertical stud drop through sole plate into crawl space; ${formatWireGauge(wireGauge)} ${racewayType.toUpperCase()} must run through bored floor joists (>= 1.25" from edge) or on running boards (not stapled to lower joist edges).`,
                 ]
               : [
-                  `NEC 334.15(C): #${wireGauge} ${racewayType.toUpperCase()} permitted through bored floor joists or fastened across lower edges of joists in dry crawl space.`,
+                  `NEC 334.15(C): ${formatWireGauge(wireGauge)} ${racewayType.toUpperCase()} permitted through bored floor joists or fastened across lower edges of joists in dry crawl space.`,
                 ]
           }
         }

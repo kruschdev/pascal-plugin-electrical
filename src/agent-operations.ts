@@ -38,6 +38,7 @@ import {
   recommendWireGauge,
 } from './nec/sizing'
 import {
+  CONDUIT_OUTER_DIAMETER_M,
   type ConduitTradeSize,
   METERS_TO_FEET,
   type OccupancyType,
@@ -246,6 +247,9 @@ export const electricalAgentOperations = {
       boxType?: string
       wireGauge?: string
       conductorCount?: number
+      roomName?: string
+      mepSourceNodeId?: string
+      furnishingSourceId?: string
     },
     context: AgentContext,
   ) => {
@@ -334,45 +338,48 @@ export const electricalAgentOperations = {
       input.conductorCount ?? (poles === 3 ? 3 : initialBreakerAmps >= 30 ? 3 : 4)
 
     const shouldAutoWire = input.autoWire !== false
-    const autoConn = shouldAutoWire
-      ? planDeviceAutoConnection(
-          record,
-          {
-            id,
-            name,
-            position: input.position,
-            rotation: input.rotation ?? 0,
-            deviceKind,
-            occupancy,
-            panelId: input.panelId,
-            circuitNumber: input.circuitNumber,
-            poles,
-            breakerAmps: initialBreakerAmps,
-            loadVa,
-            continuous,
-            gfciProtected: input.gfciProtected ?? (deviceKind === 'gfci' || deviceKind === 'weatherproof-gfci'),
-            afciProtected: input.afciProtected ?? defaultAfciForKind,
-            boxType: (input.boxType ?? autoBoxType) as import('./nec/tables').BoxType,
-            wireGauge: clampToBranchWireGauge(input.wireGauge ?? autoWireGauge),
-            conductorCount: initialConductorCount,
-          },
-          { levelId: parentId },
-        )
-      : null
-
-    const finalPanelId = autoConn?.panelId ?? input.panelId
-    const finalCircuitNumber = autoConn?.circuitNumber ?? input.circuitNumber ?? 1
-    const finalBreakerAmps = input.breakerAmps ?? autoConn?.breakerAmps ?? initialBreakerAmps
-    const finalWireGauge = clampToBranchWireGauge(
-      input.wireGauge ?? autoConn?.wireGauge ?? autoWireGauge,
+    const autoConn = planDeviceAutoConnection(
+      record,
+      {
+        id,
+        name,
+        position: input.position,
+        rotation: input.rotation ?? 0,
+        deviceKind,
+        occupancy,
+        panelId: input.panelId,
+        circuitNumber: input.circuitNumber,
+        poles,
+        breakerAmps: initialBreakerAmps,
+        loadVa,
+        continuous,
+        gfciProtected: input.gfciProtected,
+        afciProtected: input.afciProtected,
+        boxType: (input.boxType ?? autoBoxType) as import('./nec/tables').BoxType,
+        wireGauge: clampToBranchWireGauge(input.wireGauge ?? autoWireGauge),
+        conductorCount: initialConductorCount,
+        mepSourceNodeId: input.mepSourceNodeId,
+        furnishingSourceId: input.furnishingSourceId,
+      },
+      { levelId: parentId, autoWire: shouldAutoWire },
     )
-    const finalBoxType = input.boxType ?? autoConn?.boxType ?? autoBoxType
-    const finalConductorCount = input.conductorCount ?? autoConn?.conductorCount ?? initialConductorCount
+
+    const finalPanelId = shouldAutoWire ? (autoConn.panelId ?? input.panelId) : input.panelId
+    const finalCircuitNumber = shouldAutoWire
+      ? (autoConn.circuitNumber ?? input.circuitNumber ?? 1)
+      : (input.circuitNumber ?? 1)
+    const finalBreakerAmps = input.breakerAmps ?? autoConn.breakerAmps ?? initialBreakerAmps
+    const finalWireGauge = clampToBranchWireGauge(
+      input.wireGauge ?? autoConn.wireGauge ?? autoWireGauge,
+    )
+    const finalBoxType = input.boxType ?? autoConn.boxType ?? autoBoxType
+    const finalConductorCount = input.conductorCount ?? autoConn.conductorCount ?? initialConductorCount
     const finalGfciProtected =
       input.gfciProtected ??
-      autoConn?.gfciProtected ??
+      autoConn.gfciProtected ??
       (deviceKind === 'gfci' || deviceKind === 'weatherproof-gfci')
-    const finalAfciProtected = input.afciProtected ?? autoConn?.afciProtected ?? defaultAfciForKind
+    const finalAfciProtected = input.afciProtected ?? autoConn.afciProtected ?? defaultAfciForKind
+    const finalRoomName = input.roomName ?? autoConn.roomName ?? null
 
     const node = {
       object: 'node',
@@ -382,7 +389,9 @@ export const electricalAgentOperations = {
       parentId,
       visible: true,
       metadata: {
-        ...(autoConn?.roomName ? { roomName: autoConn.roomName } : {}),
+        ...(finalRoomName ? { roomName: finalRoomName } : {}),
+        ...(input.mepSourceNodeId ? { mepSourceNodeId: input.mepSourceNodeId } : {}),
+        ...(input.furnishingSourceId ? { furnishingSourceId: input.furnishingSourceId } : {}),
       },
       position: input.position,
       rotation: input.rotation ?? 0,
@@ -408,7 +417,7 @@ export const electricalAgentOperations = {
       { node, parentId: parentId ?? undefined },
     ]
     let createdRunId: string | null = null
-    if (autoConn?.run) {
+    if (shouldAutoWire && autoConn.run) {
       createdRunId = deterministicId('eleccond', nodes)
       const r = autoConn.run
       const runNode = {
@@ -453,14 +462,15 @@ export const electricalAgentOperations = {
       creates.push({ node: runNode, parentId: parentId ?? undefined })
     }
 
-    const updates = autoConn?.anchorDevicePatch
-      ? [
-          {
-            id: autoConn.anchorDevicePatch.id,
-            data: autoConn.anchorDevicePatch.patch as unknown as Partial<AnyNode>,
-          },
-        ]
-      : undefined
+    const updates =
+      shouldAutoWire && autoConn.anchorDevicePatch
+        ? [
+            {
+              id: autoConn.anchorDevicePatch.id,
+              data: autoConn.anchorDevicePatch.patch as unknown as Partial<AnyNode>,
+            },
+          ]
+        : undefined
 
     return {
       result: {
@@ -469,11 +479,11 @@ export const electricalAgentOperations = {
         panelId: finalPanelId ?? null,
         circuitNumber: finalCircuitNumber,
         levelId: parentId,
-        connectionMode: autoConn?.mode ?? 'none',
+        connectionMode: shouldAutoWire ? autoConn.mode : 'none',
         conduitRunId: createdRunId,
-        connectedFromNodeId: autoConn?.connectedFromNodeId ?? null,
-        connectedFromName: autoConn?.connectedFromName ?? null,
-        roomName: autoConn?.roomName ?? null,
+        connectedFromNodeId: shouldAutoWire ? autoConn.connectedFromNodeId : null,
+        connectedFromName: shouldAutoWire ? autoConn.connectedFromName : null,
+        roomName: finalRoomName,
       },
       changes: {
         create: creates,
@@ -523,13 +533,22 @@ export const electricalAgentOperations = {
     const racewayType: RacewayType =
       input.racewayType ?? (occupancy === 'commercial' ? 'emt' : 'nm-b')
     const allObstacles = extractTradeObstacles(record, parentId)
-    const targetMepId =
-      device.metadata && typeof device.metadata === 'object'
-        ? (device.metadata as Record<string, unknown>).mepSourceNodeId
-        : undefined
+    const selfMepIds = new Set<string>()
+    for (const endNode of [panel, device]) {
+      const meta =
+        endNode.metadata && typeof endNode.metadata === 'object'
+          ? (endNode.metadata as Record<string, unknown>)
+          : undefined
+      if (typeof meta?.mepSourceNodeId === 'string' && meta.mepSourceNodeId.length > 0) {
+        selfMepIds.add(meta.mepSourceNodeId)
+      }
+      if (typeof meta?.furnishingSourceId === 'string' && meta.furnishingSourceId.length > 0) {
+        selfMepIds.add(meta.furnishingSourceId)
+      }
+    }
     const obstacles =
-      typeof targetMepId === 'string' && targetMepId.length > 0
-        ? allObstacles.filter((o) => o.nodeId !== targetMepId)
+      selfMepIds.size > 0
+        ? allObstacles.filter((o) => !selfMepIds.has(o.nodeId))
         : allObstacles
     const walls = extractRoutingWalls(record, parentId)
     const cavities = extractRoutingCavities(record, parentId)
@@ -537,9 +556,14 @@ export const electricalAgentOperations = {
     const defaultChaseY = Math.round(Math.min(2.55, levelHeight - 0.06) * 1000) / 1000
     const routeChaseY = input.preferredChaseY ?? defaultChaseY
     const routeWallPlacement = input.wallPlacement ?? 'in-wall'
-    const route = routeElectricalRun(startPt, endPt, obstacles, {
+    const radiusForTradeSize = (ts: ConduitTradeSize): number =>
+      Math.max(0.015, (CONDUIT_OUTER_DIAMETER_M[ts] ?? 0.03) / 2)
+    const initialTradeSize: ConduitTradeSize = input.tradeSize ?? '3/4"'
+    const initialConduitRadiusM = radiusForTradeSize(initialTradeSize)
+    let route = routeElectricalRun(startPt, endPt, obstacles, {
       preferredChaseY: routeChaseY,
       clearanceM: input.clearanceM ?? 0.05,
+      conduitRadiusM: initialConduitRadiusM,
       walls,
       wallPlacement: routeWallPlacement,
       racewayType,
@@ -592,7 +616,7 @@ export const electricalAgentOperations = {
       wireGauge = largerWireGauge(ampGauge, vdCheck.recommendedGauge)
     }
 
-    let tradeSize: ConduitTradeSize = input.tradeSize ?? '3/4"'
+    let tradeSize: ConduitTradeSize = initialTradeSize
     if (
       !input.tradeSize &&
       (racewayType === 'emt' || racewayType === 'pvc-40' || racewayType === 'rmc')
@@ -606,6 +630,66 @@ export const electricalAgentOperations = {
       })
       if (!fill.compliant) {
         tradeSize = fill.recommendedTradeSize
+      }
+    }
+
+    let currentConduitRadiusM = initialConduitRadiusM
+    let finalConduitRadiusM = radiusForTradeSize(tradeSize)
+    if (finalConduitRadiusM > currentConduitRadiusM) {
+      const prevLengthIn = route.routedLengthM * METERS_TO_FEET * 12
+      const prevWireGauge = wireGauge
+      route = routeElectricalRun(startPt, endPt, obstacles, {
+        preferredChaseY: routeChaseY,
+        clearanceM: input.clearanceM ?? 0.05,
+        conduitRadiusM: finalConduitRadiusM,
+        walls,
+        wallPlacement: routeWallPlacement,
+        racewayType,
+        wireGauge,
+        cavities,
+        routingStrategy: input.routingStrategy ?? 'auto',
+      })
+      currentConduitRadiusM = finalConduitRadiusM
+      if (!input.wireGauge) {
+        const vdRecheck = calculateVoltageDrop({
+          wireGauge,
+          material: 'cu',
+          loadAmps: Math.max(0, loadAmps),
+          oneWayLengthFt: route.routedLengthFt,
+          voltage,
+          phases,
+          maxDropPct: 3.0,
+        })
+        wireGauge = largerWireGauge(wireGauge, vdRecheck.recommendedGauge)
+      }
+      const nextLengthIn = route.routedLengthM * METERS_TO_FEET * 12
+      const crossedNippleThreshold = (prevLengthIn <= 24) !== (nextLengthIn <= 24)
+      if (
+        !input.tradeSize &&
+        (wireGauge !== prevWireGauge || crossedNippleThreshold) &&
+        (racewayType === 'emt' || racewayType === 'pvc-40' || racewayType === 'rmc')
+      ) {
+        const fillRecheck = calculateConduitFill({
+          conduitType: racewayType,
+          tradeSize: '3/4"',
+          conductors: [{ gauge: wireGauge, count: totalConductors }],
+          lengthInches: nextLengthIn > 0 ? nextLengthIn : undefined,
+        })
+        tradeSize = fillRecheck.compliant ? '3/4"' : fillRecheck.recommendedTradeSize
+        finalConduitRadiusM = radiusForTradeSize(tradeSize)
+        if (finalConduitRadiusM > currentConduitRadiusM) {
+          route = routeElectricalRun(startPt, endPt, obstacles, {
+            preferredChaseY: routeChaseY,
+            clearanceM: input.clearanceM ?? 0.05,
+            conduitRadiusM: finalConduitRadiusM,
+            walls,
+            wallPlacement: routeWallPlacement,
+            racewayType,
+            wireGauge,
+            cavities,
+            routingStrategy: input.routingStrategy ?? 'auto',
+          })
+        }
       }
     }
 
@@ -629,7 +713,7 @@ export const electricalAgentOperations = {
       parentId,
       visible: true,
       metadata: {
-        runKind: 'homerun',
+        runKind: 'home-run',
         fromNodeId: panel.id,
         avoidedObstaclesCount: route.avoidedObstacles.length,
         avoidedObstacles: route.avoidedObstacles,

@@ -122,7 +122,7 @@ function phaseWireHex(
   return { hex: 0xdc2626, name: 'Leg L2 (Red 120V)' }
 }
 
-function buildFilletedWireTube(
+export function buildFilletedWireTube(
   rawPoints: Vector3[],
   radius: number,
   mat: MeshStandardMaterial,
@@ -151,21 +151,44 @@ function buildFilletedWireTube(
       const lenIn = vIn.length()
       const lenOut = vOut.length()
       if (lenIn < 1e-4 || lenOut < 1e-4) continue
+      const uIn = vIn.divideScalar(lenIn)
+      const uOut = vOut.divideScalar(lenOut)
+      const dot = uIn.dot(uOut)
+      if (dot > 0.9995) {
+        const chord = new Vector3().subVectors(next, cursor)
+        const chordLen = chord.length()
+        const lateralDev =
+          chordLen < 1e-4
+            ? curr.distanceTo(cursor)
+            : new Vector3().subVectors(curr, cursor).cross(chord).length() / chordLen
+        if (lateralDev > 1e-4 && cursor.distanceTo(curr) > 1e-4) {
+          curve.add(new LineCurve3(cursor.clone(), curr.clone()))
+          cursor = curr.clone()
+        }
+        continue
+      }
+      if (dot < -0.98) {
+        if (cursor.distanceTo(curr) > 1e-4) {
+          curve.add(new LineCurve3(cursor.clone(), curr.clone()))
+          cursor = curr.clone()
+        }
+        continue
+      }
       const r = Math.min(bendRadius, lenIn * 0.42, lenOut * 0.42)
-      const pStart = curr.clone().addScaledVector(vIn.normalize(), -r)
-      const pEnd = curr.clone().addScaledVector(vOut.normalize(), r)
+      const pStart = curr.clone().addScaledVector(uIn, -r)
+      const pEnd = curr.clone().addScaledVector(uOut, r)
       if (cursor.distanceTo(pStart) > 1e-4) {
-        curve.add(new LineCurve3(cursor, pStart))
-        cursor = pStart
+        curve.add(new LineCurve3(cursor.clone(), pStart))
+        cursor = pStart.clone()
       }
       if (pStart.distanceTo(pEnd) > 1e-4) {
         curve.add(new QuadraticBezierCurve3(pStart, curr.clone(), pEnd))
-        cursor = pEnd
+        cursor = pEnd.clone()
       }
     }
     const last = points[points.length - 1]!
     if (cursor.distanceTo(last) > 1e-4) {
-      curve.add(new LineCurve3(cursor, last))
+      curve.add(new LineCurve3(cursor.clone(), last.clone()))
     }
   }
 
@@ -559,10 +582,10 @@ export function buildWiredPanelInteriorCad(opts: WiredPanelInteriorOptions): Gro
     const laneOffsetX = (lane % 5) * 0.0052
     const laneOffsetZ = (Math.floor(lane / 5) % 3) * 0.0038
     const wireR = wireRadiusForGauge(slot.wireGauge)
-    const maxGutterX = w / 2 - wall - wireR - 0.004
+    const maxGutterX = Math.max(0.05, w / 2 - wall - wireR - 0.004)
     const maxGutterZ = zCoverPlane - 0.005 - wireR
     const xGutterHot = side * Math.min(maxGutterX, w * 0.34 + laneOffsetX)
-    const xEntry = side * (lane % 2 === 0 ? w * 0.37 : w * 0.27)
+    const xEntry = side * Math.min(maxGutterX, lane % 2 === 0 ? w * 0.37 : w * 0.27)
 
     // Route Hot Conductor(s) from top knockout -> side gutter -> 90° bend -> exact breaker terminal(s)
     if (showHots) {
@@ -599,14 +622,16 @@ export function buildWiredPanelInteriorCad(opts: WiredPanelInteriorOptions): Gro
       const neutralMat = getWireMat(is480V ? 0x94a3b8 : 0xf8fafc, isHighlighted)
       const nTargetY = Math.max(barY - barLen / 2 + 0.02, Math.min(barY + barLen / 2 - 0.02, yTopSlot))
       const zNeutral = zBack + 0.026 + (lane % 3) * 0.003
-      const xGutterNeutral = side * (w * 0.325 + (lane % 3) * 0.005)
+      const neutralWireR = wireR * 0.92
+      const maxNeutralGutterX = Math.max(0.05, w / 2 - wall - neutralWireR - 0.004)
+      const xGutterNeutral = side * Math.min(maxNeutralGutterX, w * 0.325 + (lane % 3) * 0.005)
       const nPts = [
         new Vector3(xEntry, h / 2 - 0.004, zNeutral),
         new Vector3(xGutterNeutral, h / 2 - 0.048, zNeutral),
         new Vector3(xGutterNeutral, nTargetY, zNeutral),
         new Vector3(side * neutralBarX, nTargetY, zBack + 0.025),
       ]
-      const nWire = buildFilletedWireTube(nPts, wireR * 0.92, neutralMat, 0.014)
+      const nWire = buildFilletedWireTube(nPts, neutralWireR, neutralMat, 0.014)
       if (nWire) {
         nWire.userData = {
           ...meta,
@@ -647,14 +672,16 @@ export function buildWiredPanelInteriorCad(opts: WiredPanelInteriorOptions): Gro
         Math.min(gBarCenterY + gBarLen / 2 - 0.014, yTopSlot),
       )
       const zGround = zBack + 0.011 + (lane % 2) * 0.0025
-      const xGutterGnd = side * (w * 0.445)
+      const gWireR = Math.max(0.0019, wireR * 0.8)
+      const maxGndGutterX = Math.max(0.05, w / 2 - wall - gWireR - 0.004)
+      const xGutterGnd = side * Math.min(maxGndGutterX, w * 0.445)
       const gPts = [
         new Vector3(xEntry, h / 2 - 0.004, zGround),
         new Vector3(xGutterGnd, h / 2 - 0.038, zGround),
         new Vector3(xGutterGnd, gTargetY, zGround),
         new Vector3(side * groundBarX, gTargetY, zBack + 0.011),
       ]
-      const gWire = buildFilletedWireTube(gPts, Math.max(0.0019, wireR * 0.8), gMat, 0.012)
+      const gWire = buildFilletedWireTube(gPts, gWireR, gMat, 0.012)
       if (gWire) {
         gWire.userData = {
           ...meta,
@@ -845,4 +872,197 @@ export function buildWiredPanelInteriorCad(opts: WiredPanelInteriorOptions): Gro
   }
 
   return group
+}
+
+/**
+ * Pure helper to reconcile interactive `pickedMeta` state in `PanelInteriorView`
+ * whenever `schedule` updates (refreshing Main Breaker, Copper Busbar, or branch slot metadata).
+ */
+function samePanelWireMetadata(a: PanelWireMetadata, b: PanelWireMetadata): boolean {
+  const aDevs = a.deviceIds
+  const bDevs = b.deviceIds
+  const sameDevs =
+    aDevs === bDevs ||
+    (Array.isArray(aDevs) &&
+      Array.isArray(bDevs) &&
+      aDevs.length === bDevs.length &&
+      aDevs.every((v, idx) => v === bDevs[idx]))
+  return (
+    a.kind === b.kind &&
+    a.circuitNumber === b.circuitNumber &&
+    a.description === b.description &&
+    a.poles === b.poles &&
+    a.breakerAmps === b.breakerAmps &&
+    a.wireGauge === b.wireGauge &&
+    a.loadVa === b.loadVa &&
+    a.phaseLabel === b.phaseLabel &&
+    a.conductorLabel === b.conductorLabel &&
+    sameDevs
+  )
+}
+
+export function reconcilePickedPanelMetadata(
+  prev: PanelWireMetadata | null,
+  schedule: PanelSchedule,
+  selectedCircuit: number | null,
+): { nextMeta: PanelWireMetadata | null; nextCircuit: number | null } {
+  if (!prev) return { nextMeta: null, nextCircuit: null }
+  const isThreePhase = schedule.voltageSystem !== '120/240V-1P'
+  const is480V = schedule.voltageSystem === '277/480V-3P'
+  const isCommercial = schedule.occupancy === 'commercial'
+
+  if (selectedCircuit === null) {
+    if (prev.kind === 'breaker' && prev.circuitNumber === undefined) {
+      const candidate: PanelWireMetadata = {
+        ...prev,
+        description: `${schedule.mainBreakerAmps}A ${schedule.mainType === 'main-breaker' ? 'Main Circuit Breaker' : 'Main Lugs Only (MLO)'}`,
+        breakerAmps: schedule.mainBreakerAmps,
+        poles: isThreePhase ? 3 : 2,
+      }
+      return {
+        nextCircuit: null,
+        nextMeta: samePanelWireMetadata(prev, candidate) ? prev : candidate,
+      }
+    }
+    if (prev.kind === 'busbar') {
+      const phaseMatch = prev.description?.match(/\(([^)]+)\)$/)
+      const rawPhase = phaseMatch?.[1] ?? prev.phaseLabel ?? (isThreePhase ? 'A' : 'L1')
+      const normalizedPhase = isThreePhase
+        ? rawPhase === 'L1'
+          ? 'A'
+          : rawPhase === 'L2'
+            ? 'B'
+            : rawPhase
+        : rawPhase === 'A'
+          ? 'L1'
+          : rawPhase === 'B' || rawPhase === 'C'
+            ? 'L2'
+            : rawPhase
+      const candidate: PanelWireMetadata = {
+        ...prev,
+        description: `${schedule.busRatingAmps}A Copper Phase Busbar (${normalizedPhase})`,
+        ...(prev.phaseLabel !== undefined ? { phaseLabel: normalizedPhase } : {}),
+      }
+      return {
+        nextCircuit: null,
+        nextMeta: samePanelWireMetadata(prev, candidate) ? prev : candidate,
+      }
+    }
+    if (prev.kind === 'feeder') {
+      let nextDesc = prev.description
+      let nextCond = prev.conductorLabel
+      if (prev.description?.startsWith('Service Neutral Feeder')) {
+        nextDesc = is480V ? 'Service Neutral Feeder (Gray)' : 'Service Neutral Feeder (White)'
+      } else if (prev.description === 'Service Entrance Feeder' && prev.conductorLabel) {
+        const isPole0 = /\b(L1|Phase A)\b/.test(prev.conductorLabel)
+        const isPole2 = /\bPhase C\b/.test(prev.conductorLabel)
+        const mappedPole: 'L1' | 'L2' | 'A' | 'B' | 'C' = isThreePhase
+          ? isPole0
+            ? 'A'
+            : isPole2
+              ? 'C'
+              : 'B'
+          : isPole0
+            ? 'L1'
+            : 'L2'
+        nextCond = phaseWireHex(schedule.voltageSystem, mappedPole).name
+      }
+      const candidate: PanelWireMetadata = {
+        ...prev,
+        description: nextDesc,
+        conductorLabel: nextCond,
+      }
+      return {
+        nextCircuit: null,
+        nextMeta: samePanelWireMetadata(prev, candidate) ? prev : candidate,
+      }
+    }
+    return { nextMeta: prev, nextCircuit: null }
+  }
+
+  let updatedSlot: PanelSlotEntry | null = null
+  let foundRowIdx = 0
+  for (let r = 0; r < schedule.rows.length; r++) {
+    const row = schedule.rows[r]!
+    if (row.left && !row.left.isContinuation && row.left.circuitNumber === selectedCircuit) {
+      updatedSlot = row.left
+      foundRowIdx = r
+      break
+    }
+    if (row.right && !row.right.isContinuation && row.right.circuitNumber === selectedCircuit) {
+      updatedSlot = row.right
+      foundRowIdx = r
+      break
+    }
+  }
+  if (!updatedSlot) {
+    return { nextMeta: null, nextCircuit: null }
+  }
+
+  if (prev.circuitNumber !== selectedCircuit) {
+    return { nextCircuit: selectedCircuit, nextMeta: prev }
+  }
+
+  const baseRowPhase =
+    schedule.rows[foundRowIdx]?.phaseLabel ?? (isThreePhase ? 'A' : 'L1')
+  let nextPhaseLabel: 'L1' | 'L2' | 'A' | 'B' | 'C' = baseRowPhase
+  if (prev.kind === 'wire-hot' && updatedSlot.poles > 1 && prev.phaseLabel) {
+    const prevNorm = isThreePhase
+      ? prev.phaseLabel === 'L1'
+        ? 'A'
+        : prev.phaseLabel === 'L2'
+          ? 'B'
+          : prev.phaseLabel
+      : prev.phaseLabel === 'A'
+        ? 'L1'
+        : prev.phaseLabel === 'B' || prev.phaseLabel === 'C'
+          ? 'L2'
+          : prev.phaseLabel
+    for (let p = 0; p < updatedSlot.poles; p++) {
+      const rp = schedule.rows[foundRowIdx + p]?.phaseLabel
+      if (rp === prevNorm) {
+        nextPhaseLabel = rp
+        break
+      }
+    }
+  }
+
+  const hasAfci = updatedSlot.protection.includes('AFCI')
+  const hasGfci = updatedSlot.protection.includes('GFCI')
+  const formattedGauge = formatWireGauge(updatedSlot.wireGauge)
+  let nextConductorLabel = prev.conductorLabel
+  if (prev.kind === 'wire-hot') {
+    const ph = phaseWireHex(schedule.voltageSystem, nextPhaseLabel)
+    nextConductorLabel = `${ph.name} (${formattedGauge})`
+  } else if (prev.kind === 'wire-neutral') {
+    const wasPigtail = Boolean(prev.conductorLabel?.includes('Pigtail'))
+    if (wasPigtail && (hasAfci || hasGfci)) {
+      nextConductorLabel = `${hasAfci && hasGfci ? 'Dual-Function' : hasGfci ? 'GFCI' : 'AFCI'} Neutral Pigtail`
+    } else {
+      nextConductorLabel = `${is480V ? 'Gray' : 'White'} Neutral (${formattedGauge})`
+    }
+  } else if (prev.kind === 'wire-ground') {
+    nextConductorLabel = isCommercial ? 'Green Insulated EGC' : 'Bare Copper EGC'
+  } else if (prev.conductorLabel && prev.wireGauge) {
+    nextConductorLabel = prev.conductorLabel.replace(
+      `(${formatWireGauge(prev.wireGauge)})`,
+      `(${formattedGauge})`,
+    )
+  }
+
+  const candidate: PanelWireMetadata = {
+    ...prev,
+    description: updatedSlot.description,
+    poles: updatedSlot.poles,
+    breakerAmps: updatedSlot.breakerAmps,
+    wireGauge: updatedSlot.wireGauge,
+    phaseLabel: nextPhaseLabel,
+    conductorLabel: nextConductorLabel,
+    loadVa: updatedSlot.loadVa,
+    deviceIds: updatedSlot.deviceIds,
+  }
+  return {
+    nextCircuit: selectedCircuit,
+    nextMeta: samePanelWireMetadata(prev, candidate) ? prev : candidate,
+  }
 }

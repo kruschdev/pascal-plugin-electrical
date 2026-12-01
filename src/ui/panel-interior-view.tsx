@@ -28,6 +28,7 @@ import {
   buildWiredPanelInteriorCad,
   type PanelInteriorViewMode,
   type PanelWireMetadata,
+  reconcilePickedPanelMetadata,
 } from '../cad/panel-interior'
 import type { PanelSchedule } from '../nec/panel-schedule'
 import { formatWireGauge } from '../nec/tables'
@@ -73,10 +74,16 @@ type ViewerRuntime = {
 
 export default function PanelInteriorView({
   schedule,
+  width,
+  height,
+  depth,
   nemaRating,
   onSelectDeviceIds,
 }: {
   schedule: PanelSchedule
+  width?: number
+  height?: number
+  depth?: number
   nemaRating?: 'NEMA-1' | 'NEMA-3R' | 'NEMA-4X'
   onSelectDeviceIds?: (ids: string[]) => void
 }) {
@@ -117,46 +124,21 @@ export default function PanelInteriorView({
     setPickedMeta(null)
   }, [schedule.panelId])
 
-  // Reconcile picked circuit metadata whenever schedule changes (refresh edited values or clear removed circuits)
+  // Reconcile picked circuit / main breaker / busbar metadata whenever schedule changes
   useEffect(() => {
-    if (selectedCircuit === null) return
-    let updatedSlot: PanelSchedule['rows'][number]['left'] = null
-    for (const row of schedule.rows) {
-      if (row.left && !row.left.isContinuation && row.left.circuitNumber === selectedCircuit) {
-        updatedSlot = row.left
-        break
-      }
-      if (row.right && !row.right.isContinuation && row.right.circuitNumber === selectedCircuit) {
-        updatedSlot = row.right
-        break
-      }
-    }
-    if (!updatedSlot) {
-      setSelectedCircuit(null)
-      setPickedMeta(null)
-      return
-    }
-    setPickedMeta((prev) =>
-      prev && prev.circuitNumber === selectedCircuit
-        ? {
-            ...prev,
-            description: updatedSlot.description,
-            poles: updatedSlot.poles,
-            breakerAmps: updatedSlot.breakerAmps,
-            wireGauge: updatedSlot.wireGauge,
-            conductorLabel:
-              prev.conductorLabel && prev.wireGauge
-                ? prev.conductorLabel.replace(
-                    `(${formatWireGauge(prev.wireGauge)})`,
-                    `(${formatWireGauge(updatedSlot.wireGauge)})`,
-                  )
-                : prev.conductorLabel,
-            loadVa: updatedSlot.loadVa,
-            deviceIds: updatedSlot.deviceIds,
-          }
-        : prev,
+    if (!pickedMeta) return
+    const { nextMeta, nextCircuit } = reconcilePickedPanelMetadata(
+      pickedMeta,
+      schedule,
+      selectedCircuit,
     )
-  }, [schedule, selectedCircuit])
+    if (nextCircuit !== selectedCircuit) {
+      setSelectedCircuit(nextCircuit)
+    }
+    if (nextMeta !== pickedMeta) {
+      setPickedMeta(nextMeta)
+    }
+  }, [pickedMeta, schedule, selectedCircuit])
 
   // 1. Mount-only WebGLRenderer + ResizeObserver + Orbit/Raycaster lifecycle (zero context thrashing)
   useEffect(() => {
@@ -330,6 +312,9 @@ export default function PanelInteriorView({
 
     const panelGroup = buildWiredPanelInteriorCad({
       schedule,
+      width,
+      height,
+      depth,
       nemaRating,
       viewMode,
       wires: { showHots, showNeutrals, showGrounds, showFeeders },
@@ -365,7 +350,19 @@ export default function PanelInteriorView({
     }
 
     rt.renderFrame()
-  }, [schedule, nemaRating, viewMode, showHots, showNeutrals, showGrounds, showFeeders, selectedCircuit])
+  }, [
+    schedule,
+    width,
+    height,
+    depth,
+    nemaRating,
+    viewMode,
+    showHots,
+    showNeutrals,
+    showGrounds,
+    showFeeders,
+    selectedCircuit,
+  ])
 
   // 3. Apply camera preset ONLY when preset button is clicked or user switches to a different panel
   useEffect(() => {
@@ -385,7 +382,7 @@ export default function PanelInteriorView({
       center.z + 0.02,
     )
     rt.renderFrame()
-  }, [preset, presetTick, schedule.panelId, schedule.usedSpaces, schedule.spaces])
+  }, [preset, presetTick, schedule.panelId, schedule.usedSpaces, schedule.spaces, width, height, depth])
 
   const phaseLegend =
     schedule.voltageSystem === '277/480V-3P'

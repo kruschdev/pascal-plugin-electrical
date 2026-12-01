@@ -280,6 +280,8 @@ export const electricalPanelRenderDefinition: NodeDefinition<typeof ElectricalPa
       n.condition110_26,
       n.showClearanceZone,
       n.coverRemoved,
+      n.coverRemoved ? n.busRatingAmps : 0,
+      n.coverRemoved ? n.mainBreakerAmps : 0,
       n.position[1],
     ]),
   ports: getElectricalPanelPorts,

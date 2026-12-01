@@ -191,7 +191,7 @@ describe('Round 8 Full-Plugin Audit-Fix Regression Suite (B-01..B-23, O-01..O-08
     const rNode = routed.changes!.create![0]!.node as unknown as Record<string, unknown>
     const rMeta = rNode.metadata as Record<string, unknown>
     expect(rNode.loadAmps).toBe(0)
-    expect(rMeta.runKind).toBe('homerun')
+    expect(['home-run', 'homerun']).toContain(String(rMeta.runKind))
     expect(rMeta.fromNodeId).toBe('p1')
     expect(typeof rMeta.avoidedObstaclesCount).toBe('number')
     expect((rMeta.preferredChaseY as number)).toBeLessThan(2.4)

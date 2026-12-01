@@ -37,8 +37,11 @@ import { useElectricalUi } from './store'
 
 export { ELECTRICAL_SCHEDULE_VIEW_ID }
 
-function activeLevelOf(nodes: Readonly<Record<string, AnyNode>>, selectedLevelId: string | null): string | null {
-  if (selectedLevelId && nodes[selectedLevelId]) return selectedLevelId
+export function activeLevelOf(
+  nodes: Readonly<Record<string, AnyNode>>,
+  selectedLevelId: string | null,
+): string | null {
+  if (selectedLevelId && nodes[selectedLevelId]?.type === 'level') return selectedLevelId
   for (const n of Object.values(nodes)) {
     if (n.type === 'level') return n.id
   }
@@ -287,8 +290,9 @@ export default function ElectricalRailPanel() {
         breakerAmps,
         loadVa,
         continuous: catalogSpec ? Boolean(catalogSpec.continuous) : deviceKind === 'evse',
-        gfciProtected: catalogSpec ? Boolean(catalogSpec.gfciProtected) : deviceKind === 'gfci',
-        afciProtected: catalogSpec ? Boolean(catalogSpec.afciProtected) : deviceKind === 'afci',
+        gfciProtected: catalogSpec?.gfciProtected,
+        afciProtected: catalogSpec?.afciProtected,
+        roomName: placement.zoneName ?? undefined,
         autoWire: Boolean(primaryPanel),
       },
       { activeLevelId: levelId },
@@ -497,8 +501,9 @@ export default function ElectricalRailPanel() {
               Record<string, SceneNodeLike>
             >
             const liveDevs = Object.values(liveRecord).filter((n) => n.type === 'electrical:device')
+            const liveRuns = Object.values(liveRecord).filter((n) => n.type === 'electrical:conduit-run')
             const nextCkt = needsCircuit
-              ? findNextFreePanelCircuit(primaryPanel, liveDevs, devPoles)
+              ? findNextFreePanelCircuit(primaryPanel, liveDevs, devPoles, liveRuns)
               : undefined
             updateNode(
               dev.id as never,

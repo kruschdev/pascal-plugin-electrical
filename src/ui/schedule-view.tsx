@@ -368,6 +368,9 @@ export default function ElectricalScheduleView() {
               </div>
               <PanelInteriorView
                 schedule={schedule}
+                width={typeof activePanel.width === 'number' ? activePanel.width : undefined}
+                height={typeof activePanel.height === 'number' ? activePanel.height : undefined}
+                depth={typeof activePanel.depth === 'number' ? activePanel.depth : undefined}
                 nemaRating={
                   activePanel.nemaRating === 'NEMA-3R' || activePanel.nemaRating === 'NEMA-4X'
                     ? activePanel.nemaRating

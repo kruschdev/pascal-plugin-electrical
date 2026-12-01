@@ -283,6 +283,24 @@ export function calculateConduitFill(input: ConduitFillInput): ConduitFillResult
   }
 }
 
+export function minimumConduitSize(input: {
+  conduitType: 'emt' | 'pvc-40' | 'rmc' | 'EMT' | 'PVC-40' | 'RMC'
+  conductors: ReadonlyArray<{ gauge: WireGauge; count: number }>
+  lengthInches?: number
+}): ConduitTradeSize | null {
+  const normalizedType = input.conduitType.toLowerCase() as 'emt' | 'pvc-40' | 'rmc'
+  if (!Object.hasOwn(CONDUIT_INTERNAL_AREA_SQIN, normalizedType)) return null
+  const check = calculateConduitFill({
+    conduitType: normalizedType,
+    tradeSize: '4"',
+    conductors: input.conductors,
+    lengthInches: input.lengthInches,
+  })
+  if (check.totalConductorCount === 0) return '1/2"'
+  if (!check.compliant) return null
+  return check.recommendedTradeSize
+}
+
 // ─── Box Fill (NEC Article 314.16) ──────────────────────────────────────────
 
 export type BoxFillInput = {

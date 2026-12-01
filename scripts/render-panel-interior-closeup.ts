@@ -179,28 +179,39 @@ const server = Bun.serve({
   },
 })
 
-const proc = Bun.spawn(
-  [
-    '/usr/bin/google-chrome',
-    '--headless=new',
-    '--no-sandbox',
-    '--disable-gpu-sandbox',
-    '--use-gl=angle',
-    '--use-angle=swiftshader',
-    '--enable-webgl',
-    '--ignore-gpu-blocklist',
-    '--virtual-time-budget=20000',
-    '--window-size=1920,760',
-    `--screenshot=${outImg}`,
-    `http://127.0.0.1:${server.port}/`,
-  ],
-  { stdout: 'ignore', stderr: 'pipe' },
-)
-
-const code = await proc.exited
-server.stop(true)
+const chromeBin = process.env.CHROME_BIN ?? '/usr/bin/google-chrome'
+const angleBackend = process.env.CHROME_ANGLE ?? 'gl-egl'
+let proc: Bun.Subprocess<'ignore', 'ignore', 'pipe'> | null = null
+let code = 1
+let stderrText = ''
+try {
+  proc = Bun.spawn(
+    [
+      chromeBin,
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu-sandbox',
+      '--use-gl=angle',
+      `--use-angle=${angleBackend}`,
+      '--enable-webgl',
+      '--ignore-gpu-blocklist',
+      '--virtual-time-budget=20000',
+      '--window-size=1920,760',
+      `--screenshot=${outImg}`,
+      `http://127.0.0.1:${server.port}/`,
+    ],
+    { stdout: 'ignore', stderr: 'pipe' },
+  )
+  code = await proc.exited
+  stderrText = await new Response(proc.stderr).text()
+} finally {
+  try {
+    proc?.kill('SIGKILL')
+  } catch {}
+  server.stop(true)
+}
 if (code !== 0 || !fs.existsSync(outImg)) {
-  console.error('Close-up render failed:', await new Response(proc.stderr).text())
+  console.error('Close-up render failed:', stderrText)
   process.exit(1)
 }
 console.log(`Rendered panel interior close-up (${Math.round(fs.statSync(outImg).size / 1024)} KB) at ${outImg}`)

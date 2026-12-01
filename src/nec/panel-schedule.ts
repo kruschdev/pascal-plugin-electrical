@@ -28,8 +28,10 @@ import {
   WIRE_GAUGE_ORDER,
   type WireGauge,
   clampToBranchWireGauge,
+  formatWireGauge,
   getVoltageLineToLine,
   getVoltageLineToNeutral,
+  isNonConsumingSupplyDeviceKind,
   isThreePhaseSystem,
   round2,
   sanitizeCsvCell,
@@ -176,6 +178,28 @@ function occupiedSlotsOf(
   return occupied
 }
 
+function inferRunOccupiedPoles(
+  r: SceneNodeLike,
+  threePhase: boolean,
+  vLN: number,
+  devicesById?: ReadonlyMap<string, SceneNodeLike>,
+): 1 | 2 | 3 {
+  if (r.poles === 3) return threePhase ? 3 : 2
+  if (r.poles === 2) return 2
+  if (r.poles === 1) return 1
+  if (r.phases === 3) return threePhase ? 3 : 2
+  const targetId = typeof r.targetDeviceId === 'string' ? r.targetDeviceId : undefined
+  const targetDev = targetId && devicesById ? devicesById.get(targetId) : undefined
+  if (targetDev) {
+    return effectivePoles(targetDev.poles, threePhase)
+  }
+  if (typeof r.voltage === 'number' && r.voltage > vLN + 20) {
+    if (threePhase && r.currentCarryingCount === 3) return 3
+    return 2
+  }
+  return 1
+}
+
 /**
  * Find the lowest free starting slot (`1..spaces`) on `panel` whose full multi-pole span
  * (`ckt, ckt+2, ..., ckt+(poles-1)*2`) does not collide with any existing circuit or exceed `spaces`.
@@ -184,11 +208,32 @@ export function findNextFreePanelCircuit(
   panel: SceneNodeLike | null | undefined,
   existingDevices: readonly SceneNodeLike[],
   poles: 1 | 2 | 3 = 1,
+  existingRunsOrOccupied?: readonly SceneNodeLike[] | ReadonlySet<number>,
 ): number {
   const maxSpaces = normalizePanelSpaces(panel?.spaces)
-  const threePhase = isThreePhaseSystem(resolveVoltageSystem(panel?.voltageSystem))
+  const voltageSystem = resolveVoltageSystem(panel?.voltageSystem)
+  const threePhase = isThreePhaseSystem(voltageSystem)
+  const vLN = getVoltageLineToNeutral(voltageSystem)
   const clampedPoles = effectivePoles(poles, threePhase)
   const occupied = occupiedSlotsOf(existingDevices, panel?.id, threePhase)
+  if (existingRunsOrOccupied instanceof Set) {
+    for (const slot of existingRunsOrOccupied) {
+      if (typeof slot === 'number' && slot >= 1) occupied.add(Math.floor(slot))
+    }
+  } else if (Array.isArray(existingRunsOrOccupied)) {
+    const devMap = new Map<string, SceneNodeLike>()
+    for (const d of existingDevices) devMap.set(d.id, d)
+    for (const r of existingRunsOrOccupied) {
+      if (panel?.id && r.panelId && r.panelId !== panel.id) continue
+      const rawCkt =
+        typeof r.circuitNumber === 'number' && Number.isFinite(r.circuitNumber) && r.circuitNumber >= 1
+          ? Math.floor(r.circuitNumber)
+          : 0
+      if (rawCkt <= 0) continue
+      const rPoles = inferRunOccupiedPoles(r, threePhase, vLN, devMap)
+      for (let p = 0; p < rPoles; p++) occupied.add(rawCkt + p * 2)
+    }
+  }
   for (let ckt = 1; ckt <= maxSpaces; ckt++) {
     let fits = true
     for (let p = 0; p < clampedPoles; p++) {
@@ -290,7 +335,16 @@ export function buildPanelSchedule(
           )
         : defaultCuGaugeForBreakerAmps(breakerAmps)
 
-    const totalVa = devs.reduce((sum, d) => sum + (typeof d.loadVa === 'number' ? d.loadVa : 180), 0)
+    const totalVa = devs.reduce(
+      (sum, d) =>
+        sum +
+        (isNonConsumingSupplyDeviceKind(d.deviceKind)
+          ? 0
+          : typeof d.loadVa === 'number'
+            ? Math.max(0, d.loadVa)
+            : 180),
+      0,
+    )
     const continuous = devs.some((d) => d.continuous === true)
     const protectionSet = new Set<'AFCI' | 'GFCI'>()
     for (const d of devs) {
@@ -484,11 +538,11 @@ export function formatPanelScheduleCsv(schedule: PanelSchedule): string {
         l ? sanitizeCsvCell(l.description) : 'SPARE',
         l ? l.poles : '',
         l ? l.breakerAmps : '',
-        l ? `#${l.wireGauge}` : '',
+        l ? formatWireGauge(l.wireGauge) : '',
         l ? l.loadVa : 0,
         row.phaseLabel,
         r ? r.loadVa : 0,
-        r ? `#${r.wireGauge}` : '',
+        r ? formatWireGauge(r.wireGauge) : '',
         r ? r.breakerAmps : '',
         r ? r.poles : '',
         r ? sanitizeCsvCell(r.description) : 'SPARE',
@@ -534,9 +588,10 @@ export function buildElectricalTakeoff(
     // For cables (NM-B/MC) footage is cable length; for conduit (EMT/PVC/RMC) conductor footage is length * conductor count
     const isCable = raceway === 'nm-b' || raceway === 'mc'
     const matTag = run.conductorMaterial === 'al' ? 'AL' : 'CU'
+    const formattedGauge = formatWireGauge(gauge)
     const wireKey = isCable
-      ? `${raceway.toUpperCase()} ${matTag} #${gauge}`
-      : `${matTag === 'AL' ? 'XHHW AL' : 'THHN CU'} #${gauge} AWG`
+      ? `${raceway.toUpperCase()} ${matTag} ${formattedGauge}`
+      : `${matTag === 'AL' ? 'XHHW AL' : 'THHN CU'} ${formattedGauge}`
     wireFeetByGauge[wireKey] = (wireFeetByGauge[wireKey] ?? 0) + (isCable ? lenFt : lenFt * conductors)
 
     if (!isCable) {
@@ -604,8 +659,9 @@ export function buildElectricalTakeoff(
   let totalCableFt = 0
   for (const [key, rawFt] of Object.entries(wireFeetByGauge)) {
     const withWaste = Math.ceil(rawFt * 1.1)
-    const gaugeMatch = key.match(/#([0-9/]+(?:kcmil)?)/)
-    const rollSizeFt = (gaugeMatch?.[1] && WIRE_ROLL_SIZES[gaugeMatch[1] as WireGauge]) || 250
+    const gaugeMatch = key.match(/#([0-9/]+)|\b(\d+kcmil)\b/)
+    const parsedGauge = (gaugeMatch?.[1] ?? gaugeMatch?.[2]) as WireGauge | undefined
+    const rollSizeFt = (parsedGauge && WIRE_ROLL_SIZES[parsedGauge]) || 250
     wireByGauge[key] = {
       feet: withWaste,
       rolls: Math.ceil(withWaste / rollSizeFt),

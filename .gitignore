@@ -4,6 +4,8 @@ assets/
 .turbo/
 *.tsbuildinfo
 .DS_Store
-task.md
-
 .agent/
+GEMINI_INFLIGHT.md
+*task.md
+*.db*
+

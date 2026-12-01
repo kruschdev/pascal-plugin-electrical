@@ -6,11 +6,11 @@
 [![Pascal Plugin API v1](https://img.shields.io/badge/Pascal_Plugin_API-v1-38bdf8.svg)](https://github.com/pascalorg/editor)
 [![Kernel](https://img.shields.io/badge/Kernel-%40kruschdev%2Fpascal--mep--kernel-a78bfa.svg)](https://github.com/kruschdev/pascal-mep-kernel)
 [![3D CAD Models](https://img.shields.io/badge/MIT_3D_CAD_Models-50_.glb-10b981.svg)](./docs/CAD-CATALOG.md)
-[![NEC Tests](https://img.shields.io/badge/Tests-135%2F135_Passing-22c55e.svg)](./src/__tests__)
+[![NEC Tests](https://img.shields.io/badge/Tests-161%2F161_Passing-22c55e.svg)](./src/__tests__)
 
 An open-source, MIT-licensed **Residential and Commercial NEC Electrical** plugin for [Pascal Editor](https://github.com/pascalorg/editor), now available live as an opt-in plugin on [editor.pascal.app](https://editor.pascal.app).
 
-I built this as a standalone external plugin implementing Pascal's full Plugin API v1 contract (`E-014`, `E-016`, `E-017`) on top of [`@kruschdev/pascal-mep-kernel`](https://github.com/kruschdev/pascal-mep-kernel) so it installs cleanly alongside any Pascal host (including `editor.pascal.app` via pinned GitHub commit SHA) without requiring upstream core merges. Verified with `135 / 135` unit tests (`2,343` assertions), `5 / 5` entry boundary gates, and audited across `246` real public Pascal buildings (`0` crashes, `0/0/0/0` errors on two-story Aymeric House with `0` glass cuts and `0` courtyard crossings).
+I built this as a standalone external plugin implementing Pascal's full Plugin API v1 contract (`E-014`, `E-016`, `E-017`) on top of [`@kruschdev/pascal-mep-kernel`](https://github.com/kruschdev/pascal-mep-kernel) so it installs cleanly alongside any Pascal host (including `editor.pascal.app` via pinned GitHub commit SHA) without requiring upstream core merges. Verified with `161 / 161` unit tests (`7,805` assertions), `5 / 5` entry boundary gates, and audited across `246` real public Pascal buildings (`0` crashes, `0/0/0/0` errors on two-story Aymeric House with `0` glass cuts and `0` courtyard crossings).
 
 ## 4-Trade Coordinated Cutaway (Shared `@kruschdev/pascal-mep-kernel`)
 
@@ -28,7 +28,7 @@ Watch the full two-story Aymeric House finished-to-cutaway walkthrough (Structur
 2. **Legal-Cavity Wall-Manhattan & Attic/Crawl-Space Routing with 3D Opening & Courtyard Protection**: Powered by [`@kruschdev/pascal-mep-kernel`](https://github.com/kruschdev/pascal-mep-kernel), cables route dead-center inside wall stud bays while strictly avoiding 3D door and window opening prisms (`0` glass cuts, with under-sill king-stud risers and floor-to-ceiling storefront exclusion) and open outdoor courtyards (`Lanai`, `Patio`, `Pool`, `Veranda`, `Loggia`, `Pergola`). Whenever a building has an accessible attic (`roof`, `attic` zone, or upper floor joists) or dry crawl space / unfinished basement, flexible cables (`NM-B`/`MC`) automatically transition vertically through bored top/sole plates into roof-clamped pulls across the enclosed cavity (emitting `NEC 334.23 / 320.23` guard-strip and `NEC 334.15(C)` bored floor-joist/running-board drafting notes, while enforcing the `NEC 334.12(B)(4)` wet crawl-space ban in both routing and audit, and keeping rigid `EMT`/`RMC`/`PVC` strictly orthogonal per `NEC 110.12`). Every circuit is color-coded across 3D, 2D floorplans, and the Electrical rail's live Circuit Legend (`CKT-1`..`CKT-10`).
 3. **Zoom-In 3D Panel Interior View (`Cover Off`, `Panel Cover On`, and `Cover Closed`)**: Opens inside Pascal's split-pane `Electrical Schedule` view to show the live open load center with copper busbar stabs, AFCI/GFCI breakers, neutral/ground bars, and every 90-degree-bent conductor landing cleanly on its lug. Toggling **Panel Cover On** seats a flush ANSI-61 gray steel cover with an engraved NEMA phenolic nameplate, compact NEC 110.16 arc-flash warning placard, main breaker cutout, white circuit index strips, and UL 67 galvanized spare twist-out filler plates over all live parts.
 4. **25 Live Placeable Equipment Kinds and 50 Clean-Room MIT 3D CAD Models**: Place any of 25 live equipment and device kinds directly from the Electrical rail's **Catalog Equipment** picker or `electrical_place_device` agent tool (including Solar PV Inverter, 13.5 kWh Wall Battery ESS, 200A ATS, 50A Generator Inlet, PV Rapid Shutdown, Type 2 SPD, 3-Phase VFD, Smart Slide Dimmer, 20A USB-A/USB-C Duplex, Weatherproof In-Use Bubble GFCI, Recessed Brass Floor Box, Hardwired Smoke/CO Alarm, 52" Ceiling Fan with LED Kit, and 24" Under-Cabinet LED Bar) with automatic wall/ceiling/floor placement, 2D floorplan symbols, room-aware auto-wiring, NEC compliance auditing, and BOM pricing.
-5. **Live Panelboard Schedule, NEC 220 Load Calc, and Priced BOM Takeoff**: Inspects populated Odd/Even `L1/L2` or `A/B/C` breaker circuits, wire gauges, phase balance, Residential Standard / Optional (`220.82`) and Commercial 3-phase service loads, plus live Labor (`$/hr`), Material Markup (`%`), and Material Tax (`%`) BOM totals and CSV exports alongside the live NEC compliance audit.
+5. **Live Panelboard Schedule, NEC 220 Load Calc, and Priced BOM Takeoff**: Inspects populated Odd/Even `L1/L2` or `A/B/C` breaker circuits, wire gauges, phase balance, Residential Standard / Optional (`220.82`) and Commercial 3-phase service loads, plus live Labor (`$/hr`) and Material Markup (`%`) BOM totals and CSV exports alongside the live NEC compliance audit.
 
 ## Showcase Gallery
 
@@ -126,7 +126,7 @@ setPluginDiscovery(async () => [electricalRenderPlugin])
 
 ```bash
 bun install
-bun run check              # tsc --noEmit + bun test src (135/135 tests) + 5/5 boundary & packaging gates + prod-JSX dist check
+bun run check              # tsc --noEmit + bun test src (161/161 tests) + 5/5 boundary & packaging gates + prod-JSX dist check
 bun run export:cad         # Regenerate all 50 binary .glb models in assets/cad/
 bun scripts/render-cad-thumbnails.ts # Re-render all 50 thumbnails + 5x10 contact sheet
 PASCAL_EDITOR_URL=http://127.0.0.1:3099/project/<id> bun run render:walkthrough # Re-render assets/demo-walkthrough.mp4 and .gif

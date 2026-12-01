@@ -41,11 +41,13 @@ import {
   NON_BUILDING_OUTDOOR_PATTERN,
   OUTDOOR_PATTERN,
   POOL_PATTERN,
+  WORKING_SPACE_OBSTRUCTION_NODE_TYPES,
   buildAuditWallSegments,
   extractObstructionBox,
   extractWetFixtures,
   getEquipmentSpacePrisms,
   horizontalDistToAabbXZ,
+  isFloorCoveringObstruction,
   prismIntersectsAabb,
   wallSeparatesPoints2D,
 } from './audit'
@@ -86,6 +88,7 @@ import { calculateBoxFill, calculateConduitFill, calculateVoltageDrop, recommend
 import {
   type BoxFillGauge,
   type BoxType,
+  CONDUIT_OUTER_DIAMETER_M,
   type ConduitTradeSize,
   METERS_TO_FEET,
   type OccupancyType,
@@ -98,6 +101,7 @@ import {
   getVoltageLineToLine,
   getVoltageLineToNeutral,
   getWorkingClearance110_26,
+  isNonConsumingSupplyDeviceKind,
   isThreePhaseSystem,
   isZeroYokeDeviceKind,
 } from './tables'
@@ -155,7 +159,7 @@ export type PlannedDeviceSpec = {
   loadVa: number
   continuous: boolean
   isMotor?: boolean
-  loadCategory?: 'fixed' | 'appliance' | 'motor' | 'hvac-heating' | 'hvac-cooling' | 'heat-pump'
+  loadCategory?: 'range' | 'dryer' | 'fixed' | 'appliance' | 'motor' | 'hvac-heating' | 'hvac-cooling' | 'heat-pump'
   boxType: BoxType
   wireGauge: WireGauge
   conductorCount: number
@@ -944,7 +948,9 @@ export function planNecAutoPopulate(
       if (ckt > 0) {
         for (let p = 0; p < poles; p++) occupiedSpaces.add(ckt + p * 2)
       }
-      connectedVa += typeof d.loadVa === 'number' ? d.loadVa : 180
+      if (!isNonConsumingSupplyDeviceKind(d.deviceKind)) {
+        connectedVa += typeof d.loadVa === 'number' ? Math.max(0, d.loadVa) : 180
+      }
     }
     const sharedBusA = typeof shared.busRatingAmps === 'number' ? shared.busRatingAmps : 200
     const sharedVs =
@@ -974,26 +980,13 @@ export function planNecAutoPopulate(
       (o) => o.trade === 'plumbing' || o.trade === 'hvac',
     )
     // REAL-ELC-03: Build exact same obstruction list as `audit.ts` `auditEquipmentClearances`
-    const PANEL_OBSTRUCTION_NODE_TYPES = new Set([
-      'item',
-      'procedural-item',
-      'cabinet',
-      'hvac-equipment',
-      'hvac:equipment',
-      'hvac:plenum',
-      'plumbing:equipment',
-      'plumbing:manifold',
-      'plumbing:fixture',
-      'column',
-      'structural:column',
-      'electrical:transformer',
-    ])
     const workingSpaceObstructionBoxes: Aabb3[] = []
     for (const n of all) {
       if (!belongsToLevel(nodes, n, levelId)) continue
-      if (!PANEL_OBSTRUCTION_NODE_TYPES.has(n.type)) continue
+      if (!WORKING_SPACE_OBSTRUCTION_NODE_TYPES.has(n.type)) continue
       const box = extractObstructionBox(n)
-      if (box) workingSpaceObstructionBoxes.push(box)
+      if (!box || isFloorCoveringObstruction(n, box)) continue
+      workingSpaceObstructionBoxes.push(box)
     }
 
     const panelW = occupancy === 'commercial' ? 0.51 : 0.38
@@ -2506,6 +2499,12 @@ export function planNecAutoPopulate(
 
   // 1b. Cross-Trade MEP Power Demand Ingestion (`plumbing:equipment`, `plumbing:fixture`, `hvac:equipment`, `hvac-equipment`)
   // Automatically provisions dedicated/GFCI breakers & 3D power runs for any powered plumbing or HVAC node publishing `electricalDemand`.
+  const nextStdBreaker = (minAmps: number): number => {
+    for (const std of [15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 125, 150, 175, 200]) {
+      if (std >= minAmps) return std
+    }
+    return 200
+  }
   if (bonesMode !== 'import-only') {
   const wiredMepSourceIds = new Set<string>()
   for (const existing of existingDevices) {
@@ -2556,6 +2555,7 @@ export function planNecAutoPopulate(
     'gas-meter',
     'main-shutoff-prv',
     'backwater-valve',
+    'backflow-preventer',
   ])
   const PLUMBING_120V_ONLY_KINDS = new Set([
     'water-heater-tankless-gas',
@@ -2563,7 +2563,10 @@ export function planNecAutoPopulate(
     'sump-pump',
     'sewage-ejector',
     'water-softener',
-    'boiler-hydronic',
+  ])
+  const PLUMBING_HIGH_VOLT_ONLY_KINDS = new Set([
+    'water-heater-tank-electric',
+    'water-heater-hpwh',
   ])
   const PASSIVE_HVAC_EQUIPMENT_KINDS = new Set(['mini-split-indoor'])
   const HVAC_120V_ONLY_KINDS = new Set([
@@ -2581,13 +2584,6 @@ export function planNecAutoPopulate(
     'mini-split-outdoor',
   ])
 
-  const nextStdBreaker = (minAmps: number): number => {
-    for (const std of [15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 125, 150, 175, 200]) {
-      if (std >= minAmps) return std
-    }
-    return 200
-  }
-
   const fallbackMepDemandForNode = (mepNode: SceneNodeLike): RawMepDemand | null => {
     if (mepNode.type === 'plumbing:equipment') {
       const kind = typeof mepNode.equipmentKind === 'string' ? mepNode.equipmentKind : ''
@@ -2600,19 +2596,15 @@ export function planNecAutoPopulate(
         case 'water-heater-hpwh':
           return { required: true, voltage: lineToLineVolts, poles: 2, breakerAmps: calc240Breaker(watts), loadVa: watts, continuous: true, dedicatedCircuit: true, loadCategory: 'fixed', label: 'Heat-Pump Water Heater' }
         case 'water-heater-tankless-gas':
-          return { required: true, voltage: 120, poles: 1, breakerAmps: 15, loadVa: 300, continuous: false, dedicatedCircuit: false, gfciRequired: true, loadCategory: 'fixed', label: 'Tankless Gas WH Ignition' }
+          return { required: true, voltage: 120, poles: 1, breakerAmps: 15, loadVa: 300, continuous: false, dedicatedCircuit: false, gfciRequired: true, loadCategory: 'appliance', label: 'Tankless Gas WH Ignition' }
         case 'recirc-pump':
           return { required: true, voltage: 120, poles: 1, breakerAmps: 15, loadVa: 180, continuous: true, dedicatedCircuit: false, gfciRequired: true, loadCategory: 'motor', label: 'DHW Recirculation Pump' }
         case 'sump-pump':
           return { required: true, voltage: 120, poles: 1, breakerAmps: 20, loadVa: 1200, continuous: false, dedicatedCircuit: true, gfciRequired: true, loadCategory: 'motor', label: 'Sump Pump' }
         case 'sewage-ejector':
-          return { required: true, voltage: 120, poles: 1, breakerAmps: 20, loadVa: 1500, continuous: false, dedicatedCircuit: true, gfciRequired: true, loadCategory: 'motor', label: 'Sewage Ejector Pump' }
+          return { required: true, voltage: 120, poles: 1, breakerAmps: 20, loadVa: 1440, continuous: false, dedicatedCircuit: true, gfciRequired: true, loadCategory: 'motor', label: 'Sewage Ejector Pump' }
         case 'water-softener':
-          return { required: true, voltage: 120, poles: 1, breakerAmps: 15, loadVa: 150, continuous: false, dedicatedCircuit: false, gfciRequired: true, loadCategory: 'fixed', label: 'Water Softener' }
-        case 'pressure-tank':
-          return { required: true, voltage: lineToLineVolts, poles: 2, breakerAmps: Math.max(20, nextStdBreaker((1800 / lineToLineVolts) * 1.25)), loadVa: 1800, continuous: false, dedicatedCircuit: true, loadCategory: 'motor', label: 'Well Booster Pump' }
-        case 'boiler-hydronic':
-          return { required: true, voltage: 120, poles: 1, breakerAmps: 20, loadVa: 1200, continuous: true, dedicatedCircuit: true, loadCategory: 'fixed', label: 'Hydronic Boiler' }
+          return { required: true, voltage: 120, poles: 1, breakerAmps: 15, loadVa: 150, continuous: false, dedicatedCircuit: false, gfciRequired: true, loadCategory: 'appliance', label: 'Water Softener' }
         default:
           return null
       }
@@ -2858,8 +2850,13 @@ export function planNecAutoPopulate(
         return v < 200 || p < 2
       }
     }
-    if (mepNode.type === 'plumbing:equipment' && PLUMBING_120V_ONLY_KINDS.has(eqKind)) {
-      return v >= 208 || p >= 2 || a > 20
+    if (mepNode.type === 'plumbing:equipment') {
+      if (PLUMBING_120V_ONLY_KINDS.has(eqKind)) {
+        return v >= 208 || p >= 2 || a > 20
+      }
+      if (PLUMBING_HIGH_VOLT_ONLY_KINDS.has(eqKind)) {
+        return v < 200 || p < 2
+      }
     }
     return false
   }
@@ -2887,7 +2884,7 @@ export function planNecAutoPopulate(
     }
     const explicitDemand = mepNode.electricalDemand as RawMepDemand | null | undefined
     const rawDemand: RawMepDemand | null =
-      explicitDemand === undefined
+      explicitDemand === undefined || (explicitDemand === null && eqKind.length > 0)
         ? fallbackMepDemandForNode(mepNode)
         : explicitDemand && isExplicitDemandKindMismatched(mepNode, explicitDemand)
           ? fallbackMepDemandForNode(mepNode)
@@ -2970,10 +2967,7 @@ export function planNecAutoPopulate(
           eqKind === 'gas-furnace-96' ||
           eqKind === 'gas-furnace-80')) ||
       (mepNode.type === 'plumbing:equipment' &&
-        (eqKind === 'water-heater-tank-electric' ||
-          eqKind === 'water-heater-hpwh' ||
-          eqKind === 'boiler-hydronic' ||
-          eqKind === 'pressure-tank'))
+        (eqKind === 'water-heater-tank-electric' || eqKind === 'water-heater-hpwh'))
 
     const basePos: Vec3 = [
       round3(Number(mepNode.position[0]) + Math.sin(mepRot) * radialOffsetM + Math.cos(mepRot) * lateralOffsetM),
@@ -3449,7 +3443,7 @@ export function planNecAutoPopulate(
           /\b(ev\s*charger|evse|wall\s*connector|chargepoint|wallbox|grizzl|emporia\s*(ev|charger)|autel\s*maxicharger|blink\s*hq|ford\s*(charge|connected)|rivian\s*(wall\s*)?charger|clippercreek|enphase\s*(iq\s*)?(ev|charger|hcs)|juicebox)\b/i.test(
             rawName,
           ) ||
-          /^(TSL-WC|CHG-CPH|WBX-|EMP-EV|GRZ-|LEV-EV|AUT-MX|FLO-G5|BLK-HQ|SQD-EV|SIE-VC)/i.test(catalogSku))
+          /^(TSL-WC|CHG-CPH|WBX-|EMP-EV|GRZ-|LEV-EV|AUT-M(?:A)?X|FLO-G5|BLK-HQ|SQD-EV|SIE-VC)/i.test(catalogSku))
 
       const isPortableLampSku =
         /\b(floor[- ]?lamp|table[- ]?lamp|desk[- ]?lamp|task[- ]?lamp|lamp\s*shade)\b/i.test(
@@ -3466,26 +3460,116 @@ export function planNecAutoPopulate(
             rawName,
           ))
 
-      if (isCatalogSkuNode && !isCatalogLightingSku && !isCatalogEvCharger) continue
+      const catalogNameSkuHint = `${catalogSku} ${rawName}`.toLowerCase()
+      const catalogCategoryHint = String(
+        fNode.category ?? fMeta?.category ?? fMeta?.subcategory ?? '',
+      ).toLowerCase()
+      const catalogFullHint =
+        `${catalogRecipeId} ${catalogTrade} ${catalogNameSkuHint} ${catalogCategoryHint}`.toLowerCase()
+      const isCabinetSku =
+        catalogRecipeId.startsWith('cabinet-') ||
+        catalogTrade === 'cabinetry' ||
+        catalogTrade === 'cabinets' ||
+        /\bcabinet(s|ry)?\b/i.test(catalogFullHint)
+      const hasGasFuelKeyword = /\b(gas|propane|lp)\b/i.test(catalogFullHint)
+      const isDualFuelRange = /\bdual[\s-]*fuel\b/i.test(catalogFullHint)
+
+      const isCatalogRange =
+        isCatalogSkuNode &&
+        !isCatalogEvCharger &&
+        !isCatalogLightingSku &&
+        !isCabinetSku &&
+        !(hasGasFuelKeyword && !isDualFuelRange) &&
+        !/\b(range[- ]?hood|vent[- ]?hood|exhaust|microwave)\b/i.test(catalogFullHint) &&
+        (catalogRecipeId.includes('range') ||
+          catalogRecipeId.includes('cooktop') ||
+          catalogRecipeId.includes('wall-oven') ||
+          /\b(electric\s*(range|stove|cooktop|oven)|dual[\s-]*fuel\s*(range|stove|oven)?|induction\s*(range|cooktop)|slide[- ]?in\s*range|freestanding\s*range|\brange\b|\bcooktop\b|wall\s*oven)\b/i.test(
+            catalogFullHint,
+          ))
+
+      const isWasherOnlyName =
+        /\bwasher\b/i.test(catalogNameSkuHint) && !/\bdryer\b/i.test(catalogNameSkuHint)
+      const isCatalogDryer =
+        isCatalogSkuNode &&
+        !isCatalogEvCharger &&
+        !isCatalogLightingSku &&
+        !isCatalogRange &&
+        !isCabinetSku &&
+        !hasGasFuelKeyword &&
+        !isWasherOnlyName &&
+        !/\b(hair\s*dryer|hand\s*dryer|blow\s*dryer)\b/i.test(catalogFullHint) &&
+        (/\b(electric\s*dryer|clothes\s*dryer|heat[- ]?pump\s*dryer|washer[\s/-]*dryer|\bdryer\b)\b/i.test(
+          catalogNameSkuHint,
+        ) ||
+          (catalogRecipeId.includes('dryer') &&
+            !catalogRecipeId.includes('washer') &&
+            !/\bwasher\b/i.test(catalogNameSkuHint)))
+
+      const isCatalogWaterHeater =
+        isCatalogSkuNode &&
+        !isCatalogEvCharger &&
+        !isCatalogLightingSku &&
+        !isCatalogRange &&
+        !isCatalogDryer &&
+        !isCabinetSku &&
+        !hasGasFuelKeyword &&
+        (catalogRecipeId.includes('water-heater') ||
+          catalogRecipeId.includes('hpwh') ||
+          /\b(water\s*heater|hpwh|heat[- ]?pump\s*water)\b/i.test(catalogFullHint))
+
+      const isCatalogCondenser =
+        isCatalogSkuNode &&
+        !isCatalogEvCharger &&
+        !isCatalogLightingSku &&
+        !isCatalogRange &&
+        !isCatalogDryer &&
+        !isCatalogWaterHeater &&
+        (catalogRecipeId.includes('condenser') ||
+          catalogRecipeId.includes('heat-pump') ||
+          catalogRecipeId.includes('mini-split-outdoor') ||
+          /\b(condenser|heat[- ]?pump\s*(unit|outdoor|condenser)|ac\s*unit|mini[- ]?split\s*outdoor)\b/i.test(
+            catalogFullHint,
+          ))
+
+      if (
+        isCatalogSkuNode &&
+        !isCatalogLightingSku &&
+        !isCatalogEvCharger &&
+        !isCatalogRange &&
+        !isCatalogDryer &&
+        !isCatalogWaterHeater &&
+        !isCatalogCondenser
+      ) {
+        continue
+      }
 
       const demand = (fNode.electricalDemand as FurnishingDemand | undefined) ?? undefined
       const itemKind = String(fNode.itemKind ?? '')
       const role = isCatalogEvCharger
         ? 'catalog-evse'
-        : isCatalogLightingSku
-          ? 'hardwired-luminaire'
-          : (demand?.role ??
-            (itemKind === 'tv-oled-wall' || itemKind === 'tv-oled-stand' || isNativeTvItem
-              ? 'tv-media-outlet'
-              : itemKind === 'projector-ceiling'
-                ? 'ceiling-projector-outlet'
-                : itemKind.startsWith('desktop-pc-') || itemKind === 'laptop-dock-setup'
-                  ? 'workstation-outlet'
-                  : itemKind === 'av-receiver-rack' || itemKind === 'subwoofer-powered'
-                    ? 'av-outlet'
-                    : itemKind.startsWith('light-')
-                      ? 'hardwired-luminaire'
-                      : ''))
+        : isCatalogRange
+          ? 'catalog-range'
+          : isCatalogDryer
+            ? 'catalog-dryer'
+            : isCatalogWaterHeater
+              ? 'catalog-water-heater'
+              : isCatalogCondenser
+                ? 'catalog-condenser'
+                : isCatalogLightingSku
+                  ? 'hardwired-luminaire'
+                  : (demand?.role ??
+                    (itemKind === 'tv-oled-wall' || itemKind === 'tv-oled-stand' || isNativeTvItem
+                      ? 'tv-media-outlet'
+                      : itemKind === 'projector-ceiling'
+                        ? 'ceiling-projector-outlet'
+                        : itemKind.startsWith('desktop-pc-') || itemKind === 'laptop-dock-setup'
+                          ? 'workstation-outlet'
+                          : itemKind === 'av-receiver-rack' || itemKind === 'subwoofer-powered'
+                            ? 'av-outlet'
+                            : itemKind.startsWith('light-')
+                              ? 'hardwired-luminaire'
+                              : ''))
       if (!role) continue
 
       const fZone = zoneAtPoint(zones, fx, fz)
@@ -3547,6 +3631,122 @@ export function planNecAutoPopulate(
           })
           if (addedEv) {
             dedicatedGroupCounts.set('EV Charging (NEC 625)', evDedicated.count)
+          }
+        }
+        continue
+      }
+
+      if (
+        role === 'catalog-range' ||
+        role === 'catalog-dryer' ||
+        role === 'catalog-water-heater' ||
+        role === 'catalog-condenser'
+      ) {
+        const isRange = role === 'catalog-range'
+        const isDryer = role === 'catalog-dryer'
+        const isWh = role === 'catalog-water-heater'
+        const isCond = role === 'catalog-condenser'
+        const mountY = isRange
+          ? 0.25
+          : isDryer
+            ? 0.65
+            : isCond && fy < -0.1
+              ? round3(fy + 0.9)
+              : Math.min(1.35, Math.max(0.75, fy || 1.05))
+        const spot = snapPointToNearbyWall(fx, fz, mountY, fRot, 2.2, {
+          fZone,
+          kind: 'dedicated-240v',
+        })
+        const isNearDedPos = (ex: number, ez: number): boolean =>
+          Math.hypot(ex - spot.position[0], ez - spot.position[2]) < 0.85 ||
+          Math.hypot(ex - fx, ez - fz) < 0.85
+        const dupDed =
+          planned.some((p) => p.deviceKind === 'dedicated-240v' && isNearDedPos(p.position[0], p.position[2])) ||
+          existingDevices.some(
+            (d) =>
+              d.deviceKind === 'dedicated-240v' &&
+              Array.isArray(d.position) &&
+              d.position.length >= 3 &&
+              isNearDedPos(Number(d.position[0]), Number(d.position[2])),
+          )
+        if (!dupDed) {
+          const breakerAmps = isRange
+            ? nodeWattageW > 0
+              ? nodeWattageW / lineToLineVolts > 50
+                ? nextStdBreaker(nodeWattageW / lineToLineVolts)
+                : nodeWattageW <= 7600 && nodeWattageW / lineToLineVolts <= 40
+                  ? 40
+                  : 50
+              : 50
+            : isDryer
+              ? nodeWattageW > 0 && nodeWattageW / lineToLineVolts > 30
+                ? nextStdBreaker(nodeWattageW / lineToLineVolts)
+                : 30
+              : isWh
+                ? nextStdBreaker(Math.max(30, ((nodeWattageW || 4500) / lineToLineVolts) * 1.25))
+                : nodeWattageW > 0
+                  ? Math.max(25, nextStdBreaker((nodeWattageW / lineToLineVolts) * 1.45))
+                  : 35
+          const loadVa = isRange
+            ? nodeWattageW > 0
+              ? nodeWattageW
+              : 9600
+            : isDryer
+              ? nodeWattageW > 0
+                ? nodeWattageW
+                : 5000
+              : isWh
+                ? nodeWattageW > 0
+                  ? nodeWattageW
+                  : 4500
+                : nodeWattageW > 0
+                  ? nodeWattageW
+                  : 4350
+          const baseGroup = isRange
+            ? 'Electric Range (NEC 220.55)'
+            : isDryer
+              ? 'Electric Dryer (NEC 220.54)'
+              : isWh
+                ? 'Electric Water Heater (NEC 422.13)'
+                : 'HVAC Condenser (NEC 440)'
+          const dedGroup = peekDedicatedGroupName(baseGroup)
+          const isHardwiredEquip = isWh || isCond
+          const isOutdoorCond =
+            isCond &&
+            (inOutdoorZone ||
+              fy < -0.1 ||
+              (routingWalls.length > 0 &&
+                !isPointInsideWallFootprint(
+                  fx,
+                  fz,
+                  routingWalls,
+                  interiorZonePolygons,
+                  outdoorZonePolygons,
+                  0.025,
+                )))
+          const addedDed = addPlanned({
+            name: `${roomLabel} ${rawName || catalogSku || baseGroup} (${lineToLineVolts}V ${breakerAmps}A)`,
+            position: spot.position,
+            rotation: spot.rotation,
+            deviceKind: 'dedicated-240v',
+            circuitGroup: dedGroup.name,
+            necRef: `NEC Dedicated 240V SKU (${catalogSku || role})`,
+            requiresGfci: !isHardwiredEquip && (inWetZone || isRange || isDryer),
+            requiresAfci: false,
+            breakerAmps,
+            poles: 2,
+            loadVa,
+            continuous: isWh || isCond,
+            isMotor: isCond,
+            loadCategory: isRange ? 'range' : isDryer ? 'dryer' : isWh ? 'fixed' : 'heat-pump',
+            boxType: breakerAmps >= 40 ? '4-11-16-2.125' : '4-sq-2.125',
+            wireGauge: minWireGaugeForBreakerAmps(breakerAmps),
+            furnishingSourceId: fNode.id,
+            ...(isHardwiredEquip ? { mepHardwired: true } : {}),
+            ...(isOutdoorCond ? { isExterior: true } : {}),
+          })
+          if (addedDed) {
+            dedicatedGroupCounts.set(baseGroup, dedGroup.count)
           }
         }
         continue
@@ -5050,18 +5250,182 @@ export function planNecAutoPopulate(
         Math.max(4, Math.ceil((typeof panelNode.spaces === 'number' ? panelNode.spaces : 40) / 2) * 2),
       )
 
+  const inferRunPolesOnPanel = (r: SceneNodeLike): 1 | 2 | 3 => {
+    if (r.poles === 3) return isThreePhasePanel ? 3 : 2
+    if (r.poles === 2) return 2
+    if (r.poles === 1) return 1
+    if (r.phases === 3) return isThreePhasePanel ? 3 : 2
+    const targetId = typeof r.targetDeviceId === 'string' ? r.targetDeviceId : undefined
+    const targetDev = targetId ? nodes[targetId] : undefined
+    if (targetDev) {
+      if (targetDev.poles === 3) return isThreePhasePanel ? 3 : 2
+      if (targetDev.poles === 2) return 2
+    }
+    if (typeof r.voltage === 'number' && r.voltage > vLN + 20) {
+      if (isThreePhasePanel && r.currentCarryingCount === 3) return 3
+      return 2
+    }
+    return 1
+  }
+  const conduitRadiusForTradeSize = (ts: ConduitTradeSize): number =>
+    Math.max(0.015, (CONDUIT_OUTER_DIAMETER_M[ts] ?? 0.03) / 2)
+
   // Seed phase load accumulator from ALL existing devices on this panel across every level (NEC 220.61)
+  const existingPanelRuns = all.filter(
+    (n) => n.type === 'electrical:conduit-run' && n.panelId === panelNode.id,
+  )
+  const existingLevelRuns = all.filter(
+    (n) => n.type === 'electrical:conduit-run' && belongsToLevel(nodes, n, levelId),
+  )
+  const reusedHomeRunIds = new Set<string>()
+  const hasExistingLevelConduitRun = (
+    ckt: number,
+    runKind: 'home-run' | 'daisy-chain',
+    fromId: string,
+    toId: string,
+    startPos: Vec3,
+    endPos: Vec3,
+  ): boolean => {
+    for (const r of existingLevelRuns) {
+      const rCkt =
+        typeof r.circuitNumber === 'number' && Number.isFinite(r.circuitNumber) && r.circuitNumber >= 1
+          ? Math.floor(r.circuitNumber)
+          : 0
+      if (runKind === 'home-run') {
+        if (r.panelId !== panelNode!.id || rCkt !== ckt) continue
+      } else {
+        if (r.panelId && r.panelId !== panelNode!.id) continue
+        if (rCkt > 0 && rCkt !== ckt) continue
+      }
+      const rMeta =
+        r.metadata && typeof r.metadata === 'object'
+          ? (r.metadata as Record<string, unknown>)
+          : undefined
+      const rFrom =
+        typeof r.fromNodeId === 'string'
+          ? r.fromNodeId
+          : typeof rMeta?.fromNodeId === 'string'
+            ? rMeta.fromNodeId
+            : ''
+      const rTo =
+        typeof r.targetDeviceId === 'string'
+          ? r.targetDeviceId
+          : typeof r.toNodeId === 'string'
+            ? r.toNodeId
+            : ''
+      if (rFrom && rTo && ((rFrom === fromId && rTo === toId) || (rFrom === toId && rTo === fromId))) {
+        return true
+      }
+      if (
+        runKind === 'home-run' &&
+        r.panelId === panelNode!.id &&
+        rCkt === ckt &&
+        (rMeta?.runKind === 'home-run' || rMeta?.runKind === 'homerun' || rFrom === panelNode!.id)
+      ) {
+        return true
+      }
+      if (r.panelId === panelNode!.id && Array.isArray(r.path) && r.path.length >= 2) {
+        const p0 = r.path[0] as Vec3
+        const pN = r.path[r.path.length - 1] as Vec3
+        if (Array.isArray(p0) && p0.length >= 3 && Array.isArray(pN) && pN.length >= 3) {
+          const sameForward = dist3D(p0, startPos) <= 0.22 && dist3D(pN, endPos) <= 0.08
+          const sameReverse =
+            runKind === 'daisy-chain' && dist3D(p0, endPos) <= 0.08 && dist3D(pN, startPos) <= 0.08
+          if (sameForward || sameReverse) return true
+        }
+      }
+    }
+    return false
+  }
+
   const phaseLoadVa = new Array<number>(phaseCount).fill(0)
   for (const d of panelAllDevices) {
     if (d.panelId !== panelNode.id) continue
+    if (isNonConsumingSupplyDeviceKind(d.deviceKind)) continue
     const ckt = typeof d.circuitNumber === 'number' && d.circuitNumber >= 1 ? Math.floor(d.circuitNumber) : 0
     if (ckt <= 0) continue
     const poles = d.poles === 3 ? 3 : d.poles === 2 ? 2 : 1
-    const vaPerPole = (typeof d.loadVa === 'number' ? d.loadVa : 180) / poles
+    const vaPerPole = (typeof d.loadVa === 'number' ? Math.max(0, d.loadVa) : 180) / poles
     for (let p = 0; p < poles; p++) {
       const rowIdx = Math.floor((ckt + p * 2 - 1) / 2)
       phaseLoadVa[rowIdx % phaseCount] = (phaseLoadVa[rowIdx % phaseCount] ?? 0) + vaPerPole
     }
+  }
+
+  const findReusableExistingHomeRunCircuit = (
+    anchorPos: Vec3,
+    poles: 1 | 2 | 3,
+    loadVa: number,
+  ): number | null => {
+    for (const r of existingLevelRuns) {
+      if (reusedHomeRunIds.has(r.id)) continue
+      if (r.panelId !== panelNode!.id) continue
+      const rCkt =
+        typeof r.circuitNumber === 'number' && Number.isFinite(r.circuitNumber) && r.circuitNumber >= 1
+          ? Math.floor(r.circuitNumber)
+          : 0
+      if (rCkt <= 0 || rCkt + (poles - 1) * 2 > maxPanelSpaces) continue
+      const rMeta =
+        r.metadata && typeof r.metadata === 'object'
+          ? (r.metadata as Record<string, unknown>)
+          : undefined
+      const rFrom =
+        typeof r.fromNodeId === 'string'
+          ? r.fromNodeId
+          : typeof rMeta?.fromNodeId === 'string'
+            ? rMeta.fromNodeId
+            : ''
+      if (rMeta?.runKind === 'daisy-chain') continue
+      if (!Array.isArray(r.path) || r.path.length < 2) continue
+      const p0 = r.path[0] as Vec3
+      const pN = r.path[r.path.length - 1] as Vec3
+      if (!Array.isArray(p0) || p0.length < 3 || !Array.isArray(pN) || pN.length < 3) continue
+      const startsAtPanel =
+        rMeta?.runKind === 'home-run' ||
+        rMeta?.runKind === 'homerun' ||
+        rFrom === panelNode!.id ||
+        dist3D(p0, panelTopPt) <= 0.3
+      if (!startsAtPanel || dist3D(pN, anchorPos) > 0.08) continue
+
+      const rPoles = inferRunPolesOnPanel(r)
+      if (rPoles !== poles) continue
+
+      // Verify no existing/already-assigned device or other run conflicts with `[rCkt, rCkt+2, ...]`
+      const conflictSlots = new Set<number>()
+      for (const d of virtualDeviceList) {
+        if (d.panelId !== panelNode!.id) continue
+        const c = typeof d.circuitNumber === 'number' && d.circuitNumber >= 1 ? Math.floor(d.circuitNumber) : 0
+        if (c <= 0) continue
+        const dPoles = d.poles === 3 ? 3 : d.poles === 2 ? 2 : 1
+        for (let p = 0; p < dPoles; p++) conflictSlots.add(c + p * 2)
+      }
+      for (const otherRun of existingPanelRuns) {
+        if (otherRun.id === r.id) continue
+        const c =
+          typeof otherRun.circuitNumber === 'number' && otherRun.circuitNumber >= 1
+            ? Math.floor(otherRun.circuitNumber)
+            : 0
+        if (c <= 0) continue
+        const oPoles = inferRunPolesOnPanel(otherRun)
+        for (let p = 0; p < oPoles; p++) conflictSlots.add(c + p * 2)
+      }
+      let slotFree = true
+      for (let p = 0; p < poles; p++) {
+        if (conflictSlots.has(rCkt + p * 2)) {
+          slotFree = false
+          break
+        }
+      }
+      if (!slotFree) continue
+
+      reusedHomeRunIds.add(r.id)
+      for (let p = 0; p < poles; p++) {
+        const ph = (Math.floor((rCkt - 1) / 2) + p) % phaseCount
+        phaseLoadVa[ph] = (phaseLoadVa[ph] ?? 0) + loadVa / poles
+      }
+      return rCkt
+    }
+    return null
   }
 
   const pickBalancedFreeCircuit = (loadVa: number, poles: 1 | 2 | 3 = 1): number => {
@@ -5073,6 +5437,12 @@ export function planNecAutoPopulate(
       const dPoles = d.poles === 3 ? 3 : d.poles === 2 ? 2 : 1
       for (let p = 0; p < dPoles; p++) occupied.add(c + p * 2)
     }
+    for (const r of existingPanelRuns) {
+      const c = typeof r.circuitNumber === 'number' && r.circuitNumber >= 1 ? Math.floor(r.circuitNumber) : 0
+      if (c <= 0) continue
+      const rPoles = inferRunPolesOnPanel(r)
+      for (let p = 0; p < rPoles; p++) occupied.add(c + p * 2)
+    }
 
     if (poles === 3) {
       for (let slot = 1; slot + 4 <= maxPanelSpaces; slot++) {
@@ -5083,7 +5453,7 @@ export function planNecAutoPopulate(
         }
         return slot
       }
-      const fallback = findNextFreePanelCircuit(panelNode, virtualDeviceList, 3)
+      const fallback = findNextFreePanelCircuit(panelNode, virtualDeviceList, 3, occupied)
       for (let p = 0; p < 3; p++) {
         const ph = (Math.floor((fallback - 1) / 2) + p) % phaseCount
         phaseLoadVa[ph] = (phaseLoadVa[ph] ?? 0) + loadVa / 3
@@ -5111,7 +5481,7 @@ export function planNecAutoPopulate(
         phaseLoadVa[p1] = (phaseLoadVa[p1] ?? 0) + loadVa / 2
         return bestSlot
       }
-      const fallback = findNextFreePanelCircuit(panelNode, virtualDeviceList, 2)
+      const fallback = findNextFreePanelCircuit(panelNode, virtualDeviceList, 2, occupied)
       const fb0 = Math.floor((fallback - 1) / 2) % phaseCount
       const fb1 = (fb0 + 1) % phaseCount
       phaseLoadVa[fb0] = (phaseLoadVa[fb0] ?? 0) + loadVa / 2
@@ -5133,7 +5503,7 @@ export function planNecAutoPopulate(
         }
       }
     }
-    const fallback = findNextFreePanelCircuit(panelNode, virtualDeviceList, 1)
+    const fallback = findNextFreePanelCircuit(panelNode, virtualDeviceList, 1, occupied)
     const fbPhase = Math.floor((fallback - 1) / 2) % phaseCount
     phaseLoadVa[fbPhase] = (phaseLoadVa[fbPhase] ?? 0) + loadVa
     return fallback
@@ -5192,7 +5562,6 @@ export function planNecAutoPopulate(
       1,
       Math.round((totalLoadVa / (circuitPoles === 3 ? voltage * Math.sqrt(3) : voltage)) * 100) / 100,
     )
-    const ckt = pickBalancedFreeCircuit(totalLoadVa, circuitPoles)
 
     // Order chain: start with device closest to panel, then greedy nearest-neighbor outlet-to-outlet!
     // For Smoke/CO & Lighting circuits, route constant hot through the pilot switch/light first,
@@ -5228,6 +5597,12 @@ export function planNecAutoPopulate(
           return [...orderedPilot, ...orderNearest(smokeAlarms, smokeStart)]
         })()
       : orderNearest(bucket.items, panelTopPt)
+
+    const adoptedCkt =
+      ordered.length > 0
+        ? findReusableExistingHomeRunCircuit(ordered[0]!.position, circuitPoles, totalLoadVa)
+        : null
+    const ckt = adoptedCkt ?? pickBalancedFreeCircuit(totalLoadVa, circuitPoles)
 
     // Pre-route Home Run & Daisy-Chain Hops so final voltage-drop / ampacity wireGauge propagates to EVERY device box!
     const anyContinuous = ordered.some((d) => d.continuous)
@@ -5274,15 +5649,34 @@ export function planNecAutoPopulate(
     })
     circuitWireGauge = largerGauge(circuitWireGauge, ampGauge)
 
-    const hrRoute = (() => {
+    const resolveRunTradeSize = (
+      routedLengthM: number,
+      conductorCount: number,
+      gauge: WireGauge = circuitWireGauge,
+    ): ConduitTradeSize => {
+      if (runRacewayType === 'emt' || runRacewayType === 'pvc-40' || runRacewayType === 'rmc') {
+        const fill = calculateConduitFill({
+          conduitType: runRacewayType,
+          tradeSize: '3/4"',
+          conductors: [{ gauge, count: conductorCount }],
+          lengthInches: routedLengthM * METERS_TO_FEET * 12,
+        })
+        if (!fill.compliant) return fill.recommendedTradeSize
+      }
+      return '3/4"'
+    }
+
+    const baseConduitRadiusM = conduitRadiusForTradeSize('3/4"')
+    const routeHomeRunWithRadius = (radiusM: number, gauge: WireGauge) => {
       if (!includeWiring || ordered.length === 0) return null
       const hrObs = obstaclesForTarget([ordered[0]!.mepSourceNodeId, ordered[0]!.furnishingSourceId])
       const hrOpts = {
         preferredChaseY: circuitChaseY,
         clearanceM: 0.05,
+        conduitRadiusM: radiusM,
         walls: routingWalls,
         racewayType: runRacewayType,
-        wireGauge: circuitWireGauge,
+        wireGauge: gauge,
         cavities: circuitCavities,
         routingStrategy,
         laneOffsetLateralM: circuitLaneLateralM,
@@ -5295,38 +5689,42 @@ export function planNecAutoPopulate(
       if (koRoute.remainingClashes.length === 0 || knockoutOffM === 0) return koRoute
       const centerRoute = routeElectricalRun(panelTopPt, ordered[0]!.position, hrObs, hrOpts)
       return centerRoute.remainingClashes.length < koRoute.remainingClashes.length ? centerRoute : koRoute
-    })()
+    }
+    const routeHopWithRadius = (hopIdx: number, radiusM: number, gauge: WireGauge) => {
+      const fromDev = ordered[hopIdx]!
+      const toDev = ordered[hopIdx + 1]!
+      return routeElectricalRun(
+        fromDev.position,
+        toDev.position,
+        obstaclesForTarget([
+          fromDev.mepSourceNodeId,
+          fromDev.furnishingSourceId,
+          toDev.mepSourceNodeId,
+          toDev.furnishingSourceId,
+        ]),
+        {
+          preferredChaseY: circuitChaseY,
+          clearanceM: 0.05,
+          conduitRadiusM: radiusM,
+          walls: routingWalls,
+          racewayType: runRacewayType,
+          wireGauge: gauge,
+          cavities: circuitCavities,
+          routingStrategy,
+          laneOffsetLateralM: circuitLaneLateralM,
+          nodes,
+          levelId,
+          interiorPolygons: interiorZonePolygons,
+          outdoorPolygons: outdoorZonePolygons,
+        },
+      )
+    }
+
+    let hrRoute = routeHomeRunWithRadius(baseConduitRadiusM, circuitWireGauge)
     const hopRoutes: Array<ReturnType<typeof routeElectricalRun>> = []
     if (includeWiring && ordered.length > 1) {
       for (let i = 0; i < ordered.length - 1; i++) {
-        const fromDev = ordered[i]!
-        const toDev = ordered[i + 1]!
-        hopRoutes.push(
-          routeElectricalRun(
-            fromDev.position,
-            toDev.position,
-            obstaclesForTarget([
-              fromDev.mepSourceNodeId,
-              fromDev.furnishingSourceId,
-              toDev.mepSourceNodeId,
-              toDev.furnishingSourceId,
-            ]),
-            {
-              preferredChaseY: circuitChaseY,
-              clearanceM: 0.05,
-              walls: routingWalls,
-              racewayType: runRacewayType,
-              wireGauge: circuitWireGauge,
-              cavities: circuitCavities,
-              routingStrategy,
-              laneOffsetLateralM: circuitLaneLateralM,
-              nodes,
-              levelId,
-              interiorPolygons: interiorZonePolygons,
-              outdoorPolygons: outdoorZonePolygons,
-            },
-          ),
-        )
+        hopRoutes.push(routeHopWithRadius(i, baseConduitRadiusM, circuitWireGauge))
       }
     }
 
@@ -5344,22 +5742,41 @@ export function planNecAutoPopulate(
         maxDropPct: 3.0,
       })
       circuitWireGauge = largerGauge(circuitWireGauge, vdCheck.recommendedGauge)
-    }
 
-    const resolveRunTradeSize = (
-      routedLengthM: number,
-      conductorCount: number,
-    ): ConduitTradeSize => {
-      if (runRacewayType === 'emt' || runRacewayType === 'pvc-40' || runRacewayType === 'rmc') {
-        const fill = calculateConduitFill({
-          conduitType: runRacewayType,
-          tradeSize: '3/4"',
-          conductors: [{ gauge: circuitWireGauge, count: conductorCount }],
-          lengthInches: routedLengthM * METERS_TO_FEET * 12,
-        })
-        if (!fill.compliant) return fill.recommendedTradeSize
+      // Re-route with actual conduit outer radius whenever tradeSize upsizes above 3/4"
+      const hrCondCount = circuitPoles === 3 ? 4 : 3
+      const hrTs = resolveRunTradeSize(hrRoute.routedLengthM, hrCondCount)
+      const hrRad = conduitRadiusForTradeSize(hrTs)
+      let reroutedForRadius = false
+      if (hrTs !== '3/4"' && hrTs !== '1/2"' && hrRad > baseConduitRadiusM) {
+        hrRoute = routeHomeRunWithRadius(hrRad, circuitWireGauge)
+        reroutedForRadius = true
       }
-      return '3/4"'
+      for (let i = 0; i < hopRoutes.length; i++) {
+        const isSmokeHop =
+          ordered[i]!.deviceKind === 'smoke-co' && ordered[i + 1]!.deviceKind === 'smoke-co'
+        const hopCondCount = isSmokeHop ? 4 : circuitPoles === 3 ? 4 : 3
+        const hopTs = resolveRunTradeSize(hopRoutes[i]!.routedLengthM, hopCondCount)
+        const hopRad = conduitRadiusForTradeSize(hopTs)
+        if (hopTs !== '3/4"' && hopTs !== '1/2"' && hopRad > baseConduitRadiusM) {
+          hopRoutes[i] = routeHopWithRadius(i, hopRad, circuitWireGauge)
+          reroutedForRadius = true
+        }
+      }
+      if (reroutedForRadius && hrRoute) {
+        const recheckDropFt =
+          hrRoute.routedLengthFt + 0.5 * hopRoutes.reduce((sum, r) => sum + r.routedLengthFt, 0)
+        const vdRecheck = calculateVoltageDrop({
+          wireGauge: circuitWireGauge,
+          material: 'cu',
+          loadAmps: circuitLoadAmps,
+          oneWayLengthFt: recheckDropFt,
+          voltage,
+          phases,
+          maxDropPct: 3.0,
+        })
+        circuitWireGauge = largerGauge(circuitWireGauge, vdRecheck.recommendedGauge)
+      }
     }
 
     // Materialize finalized PlannedDeviceSpecs using final circuitWireGauge & NEC 314.16 box-fill check
@@ -5435,44 +5852,71 @@ export function planNecAutoPopulate(
 
     if (includeWiring && hrRoute && circuitDevices.length > 0) {
       const firstDev = circuitDevices[0]!
-      totalAvoided += hrRoute.avoidedObstacles.length
+      const hrStartPt = (hrRoute.path[0] as Vec3 | undefined) ?? panelTopPt
 
       // A. HOME RUN: Panel -> First Device on circuit (yielding around all Plumbing, HVAC, Structural)
-      const hrTotalConductors = circuitPoles === 3 ? 4 : 3
-      plannedRuns.push({
-        tempId: `auto_run_${runSeq++}`,
-        name: `CKT-${ckt} Home Run (${bucket.groupName})`,
-        runKind: 'home-run',
-        panelId: panelNode!.id,
-        fromNodeId: panelNode!.id,
-        targetDeviceId: firstDev.tempId,
-        circuitNumber: ckt,
-        occupancy,
-        racewayType: runRacewayType,
-        tradeSize: resolveRunTradeSize(hrRoute.routedLengthM, hrTotalConductors),
-        wireGauge: circuitWireGauge,
-        currentCarryingCount: circuitPoles === 3 ? 3 : 2,
-        totalConductorCount: hrTotalConductors,
-        loadAmps: circuitLoadAmps,
-        continuous: anyContinuous,
-        voltage,
-        phases,
-        path: hrRoute.path,
-        avoidedObstaclesCount: hrRoute.avoidedObstacles.length,
-        routingMode: hrRoute.routingMode,
-        necNotes: hrRoute.necNotes,
-        preferredChaseY: circuitChaseY,
-        laneOffsetLateralM: circuitLaneLateralM,
-        atticY: circuitCavities.atticY,
-        crawlSpaceY: circuitCavities.crawlSpaceY,
-        wallPlacement: 'in-wall',
-      })
-      homeRunCount = 1
+      if (
+        !hasExistingLevelConduitRun(
+          ckt,
+          'home-run',
+          panelNode!.id,
+          firstDev.tempId,
+          hrStartPt,
+          firstDev.position,
+        )
+      ) {
+        totalAvoided += hrRoute.avoidedObstacles.length
+        const hrTotalConductors = circuitPoles === 3 ? 4 : 3
+        plannedRuns.push({
+          tempId: `auto_run_${runSeq++}`,
+          name: `CKT-${ckt} Home Run (${bucket.groupName})`,
+          runKind: 'home-run',
+          panelId: panelNode!.id,
+          fromNodeId: panelNode!.id,
+          targetDeviceId: firstDev.tempId,
+          circuitNumber: ckt,
+          occupancy,
+          racewayType: runRacewayType,
+          tradeSize: resolveRunTradeSize(hrRoute.routedLengthM, hrTotalConductors),
+          wireGauge: circuitWireGauge,
+          currentCarryingCount: circuitPoles === 3 ? 3 : 2,
+          totalConductorCount: hrTotalConductors,
+          loadAmps: circuitLoadAmps,
+          continuous: anyContinuous,
+          voltage,
+          phases,
+          path: hrRoute.path,
+          avoidedObstaclesCount: hrRoute.avoidedObstacles.length,
+          routingMode: hrRoute.routingMode,
+          necNotes: hrRoute.necNotes,
+          preferredChaseY: circuitChaseY,
+          laneOffsetLateralM: circuitLaneLateralM,
+          atticY: circuitCavities.atticY,
+          crawlSpaceY: circuitCavities.crawlSpaceY,
+          wallPlacement: 'in-wall',
+        })
+        homeRunCount = 1
+      } else {
+        // Reused valid existing home run on matching circuitNumber
+        homeRunCount = 1
+      }
 
       // B. DAISY-CHAIN BRANCH RUNS: Device 1 -> Device 2 -> ... -> Device N (outlet-to-outlet / 14/3 smoke interconnect!)
       for (let i = 0; i < circuitDevices.length - 1; i++) {
         const fromDev = circuitDevices[i]!
         const toDev = circuitDevices[i + 1]!
+        if (
+          hasExistingLevelConduitRun(
+            ckt,
+            'daisy-chain',
+            fromDev.tempId,
+            toDev.tempId,
+            fromDev.position,
+            toDev.position,
+          )
+        ) {
+          continue
+        }
         const hopRoute = hopRoutes[i]!
         totalAvoided += hopRoute.avoidedObstacles.length
         const isSmokeInterconnect =
@@ -5534,7 +5978,16 @@ export function planNecAutoPopulate(
   // Auto-size a freshly created panelboard's bus & main breaker per NEC 240.6(A) / 408.30
   // when connected floor load exceeds 78% of the default 200A / 400A rating (e.g. multi-unit apartment floors)
   if (createdPanel) {
-    const totalConnectedVa = assignedDevices.reduce((sum, d) => sum + (typeof d.loadVa === 'number' ? d.loadVa : 180), 0)
+    const totalConnectedVa = assignedDevices.reduce(
+      (sum, d) =>
+        sum +
+        (isNonConsumingSupplyDeviceKind(d.deviceKind)
+          ? 0
+          : typeof d.loadVa === 'number'
+            ? Math.max(0, d.loadVa)
+            : 180),
+      0,
+    )
     const vll = getVoltageLineToLine(panelVoltageSystem)
     const totalLineAmps = isThreePhasePanel ? totalConnectedVa / (vll * Math.sqrt(3)) : totalConnectedVa / vll
     const stdPanelRatings = [200, 225, 400, 600, 800, 1200]
@@ -5590,11 +6043,81 @@ export type AutoConnectDeviceDraft = {
   breakerAmps: number
   loadVa: number
   continuous: boolean
-  gfciProtected: boolean
-  afciProtected: boolean
+  gfciProtected?: boolean
+  afciProtected?: boolean
   boxType: BoxType
   wireGauge: WireGauge
   conductorCount: number
+  mepSourceNodeId?: string
+  furnishingSourceId?: string
+}
+
+const AUTO_GFCI_OUTLET_KINDS: ReadonlySet<string> = new Set([
+  'duplex',
+  'gfci',
+  'afci',
+  'usb-duplex',
+  'weatherproof-gfci',
+  'floor-box',
+  'dedicated-240v',
+  'evse',
+])
+
+const AUTO_AFCI_EXCLUDED_KINDS: ReadonlySet<string> = new Set([
+  'transfer-switch',
+  'solar-inverter',
+  'spd',
+  'generator-inlet',
+  'rapid-shutdown',
+  'battery-ess',
+  'vfd',
+  'motor-load',
+  'junction-box',
+  'disconnect',
+  'dedicated-240v',
+  'evse',
+])
+
+function resolveScopedDeviceProtection(params: {
+  deviceKind: string
+  occupancy: OccupancyType
+  poles: 1 | 2 | 3
+  breakerAmps: number
+  explicitGfci: boolean | undefined
+  explicitAfci: boolean | undefined
+  isWetZone: boolean
+  isHabitableAfciZone: boolean
+  anchorGfci?: boolean
+  anchorAfci?: boolean
+}): { gfciProtected: boolean; afciProtected: boolean } {
+  const {
+    deviceKind,
+    occupancy,
+    poles,
+    breakerAmps,
+    explicitGfci,
+    explicitAfci,
+    isWetZone,
+    isHabitableAfciZone,
+    anchorGfci = false,
+    anchorAfci = false,
+  } = params
+  const autoGfci =
+    deviceKind === 'gfci' ||
+    deviceKind === 'weatherproof-gfci' ||
+    (AUTO_GFCI_OUTLET_KINDS.has(deviceKind) && (isWetZone || anchorGfci))
+  const is120vBranchScope =
+    poles === 1 && breakerAmps <= 20 && !AUTO_AFCI_EXCLUDED_KINDS.has(deviceKind)
+  const autoAfci =
+    deviceKind === 'afci' ||
+    (is120vBranchScope &&
+      ((occupancy === 'residential' && deviceKind === 'smoke-co') ||
+        isHabitableAfciZone ||
+        anchorAfci))
+  return {
+    gfciProtected: explicitGfci ?? autoGfci,
+    afciProtected: explicitAfci ?? autoAfci,
+  }
 }
 
 export type PlannedDeviceConnectionRun = {
@@ -5701,33 +6224,60 @@ function pickPhaseBalancedCircuit(
   existingDevices: readonly SceneNodeLike[],
   poles: 1 | 2 | 3,
   loadVa: number,
+  existingPanelRuns: readonly SceneNodeLike[] = [],
 ): number {
   if (poles > 1) {
-    return findNextFreePanelCircuit(panelNode, existingDevices, poles)
+    return findNextFreePanelCircuit(panelNode, existingDevices, poles, existingPanelRuns)
   }
   const voltageSystem: VoltageSystem =
     panelNode.voltageSystem === '120/208V-3P' || panelNode.voltageSystem === '277/480V-3P'
       ? panelNode.voltageSystem
       : '120/240V-1P'
-  const phaseCount = voltageSystem !== '120/240V-1P' ? 3 : 2
+  const threePhase = voltageSystem !== '120/240V-1P'
+  const vLN = getVoltageLineToNeutral(voltageSystem)
+  const phaseCount = threePhase ? 3 : 2
   const maxSpaces = Math.min(
     84,
     Math.max(4, Math.ceil((typeof panelNode.spaces === 'number' ? panelNode.spaces : 40) / 2) * 2),
   )
   const occupied = new Set<number>()
   const phaseVa = new Array<number>(phaseCount).fill(0)
+  const devMap = new Map<string, SceneNodeLike>()
 
   for (const d of existingDevices) {
+    devMap.set(d.id, d)
     if (d.panelId !== panelNode.id) continue
     const c = typeof d.circuitNumber === 'number' && d.circuitNumber >= 1 ? Math.floor(d.circuitNumber) : 0
     if (c <= 0) continue
-    const dPoles = d.poles === 3 ? 3 : d.poles === 2 ? 2 : 1
-    const vaPerPole = (typeof d.loadVa === 'number' ? d.loadVa : 180) / dPoles
+    const dPoles = d.poles === 3 ? (threePhase ? 3 : 2) : d.poles === 2 ? 2 : 1
+    const rawDevVa = isNonConsumingSupplyDeviceKind(d.deviceKind)
+      ? 0
+      : typeof d.loadVa === 'number'
+        ? Math.max(0, d.loadVa)
+        : 180
+    const vaPerPole = rawDevVa / dPoles
     for (let p = 0; p < dPoles; p++) {
       occupied.add(c + p * 2)
       const rowIdx = Math.floor((c + p * 2 - 1) / 2)
       phaseVa[rowIdx % phaseCount] = (phaseVa[rowIdx % phaseCount] ?? 0) + vaPerPole
     }
+  }
+  for (const r of existingPanelRuns) {
+    if (r.panelId && r.panelId !== panelNode.id) continue
+    const c = typeof r.circuitNumber === 'number' && r.circuitNumber >= 1 ? Math.floor(r.circuitNumber) : 0
+    if (c <= 0) continue
+    const targetDev = typeof r.targetDeviceId === 'string' ? devMap.get(r.targetDeviceId) : undefined
+    const rPoles =
+      r.poles === 3 || r.phases === 3 || targetDev?.poles === 3
+        ? threePhase
+          ? 3
+          : 2
+        : r.poles === 2 ||
+            targetDev?.poles === 2 ||
+            (typeof r.voltage === 'number' && r.voltage > vLN + 20)
+          ? 2
+          : 1
+    for (let p = 0; p < rPoles; p++) occupied.add(c + p * 2)
   }
 
   const phaseOrder = Array.from({ length: phaseCount }, (_, i) => i).sort(
@@ -5743,7 +6293,7 @@ function pickPhaseBalancedCircuit(
       }
     }
   }
-  return findNextFreePanelCircuit(panelNode, existingDevices, 1)
+  return findNextFreePanelCircuit(panelNode, existingDevices, 1, occupied)
 }
 
 /**
@@ -6003,14 +6553,17 @@ export function planDeviceAutoConnection(
     levelId?: string | null
     racewayType?: RacewayType
     preferredChaseY?: number
+    autoWire?: boolean
   } = {},
 ): DeviceAutoConnectionPlan {
   const all = Object.values(nodes)
   const levelId = options.levelId ?? all.find((n) => n.type === 'level')?.id ?? null
   const panelNode =
-    (draft.panelId ? nodes[draft.panelId] : undefined) ??
-    all.find((n) => n.type === 'electrical:panel' && belongsToLevel(nodes, n, levelId)) ??
-    all.find((n) => n.type === 'electrical:panel' && isPanelInSameBuilding(nodes, n, levelId))
+    options.autoWire === false
+      ? undefined
+      : (draft.panelId ? nodes[draft.panelId] : undefined) ??
+        all.find((n) => n.type === 'electrical:panel' && belongsToLevel(nodes, n, levelId)) ??
+        all.find((n) => n.type === 'electrical:panel' && isPanelInSameBuilding(nodes, n, levelId))
 
   if (!panelNode || panelNode.type !== 'electrical:panel') {
     const zonesNoPanel = extractZones(nodes, levelId)
@@ -6028,15 +6581,24 @@ export function planDeviceAutoConnection(
     const isAfci = Boolean(
       draft.occupancy === 'residential' && tz && isHabitableAfci(tCat) && !isBathroom(tCat),
     )
+    const protNoPanel = resolveScopedDeviceProtection({
+      deviceKind: draft.deviceKind,
+      occupancy: draft.occupancy,
+      poles: draft.poles,
+      breakerAmps: draft.breakerAmps,
+      explicitGfci: draft.gfciProtected,
+      explicitAfci: draft.afciProtected,
+      isWetZone: isWet,
+      isHabitableAfciZone: isAfci,
+    })
     return {
       mode: 'none',
-      panelId: null,
+      panelId: draft.panelId ?? null,
       circuitNumber: draft.circuitNumber ?? 1,
       breakerAmps: draft.breakerAmps,
       wireGauge: clampToBranchWireGauge(draft.wireGauge),
-      gfciProtected:
-        draft.deviceKind === 'smoke-co' ? Boolean(draft.gfciProtected) : draft.gfciProtected || isWet,
-      afciProtected: draft.afciProtected || isAfci,
+      gfciProtected: protNoPanel.gfciProtected,
+      afciProtected: protNoPanel.afciProtected,
       boxType: draft.boxType,
       conductorCount: draft.conductorCount,
       roomName: tz?.name ?? null,
@@ -6056,12 +6618,44 @@ export function planDeviceAutoConnection(
     .map((z) => z.polygon)
   const routingWalls = extractRoutingWalls(nodes, levelId)
   const cavities = extractRoutingCavities(nodes, levelId)
-  const obstacles = extractTradeObstacles(nodes, levelId)
+  const rawObstacles = extractTradeObstacles(nodes, levelId)
+  const extractSourceIds = (n: SceneNodeLike | undefined | null): string[] => {
+    if (!n) return []
+    const meta =
+      n.metadata && typeof n.metadata === 'object'
+        ? (n.metadata as Record<string, unknown>)
+        : undefined
+    const out: string[] = []
+    for (const v of [
+      n.mepSourceNodeId,
+      meta?.mepSourceNodeId,
+      n.furnishingSourceId,
+      meta?.furnishingSourceId,
+    ]) {
+      if (typeof v === 'string' && v.length > 0) out.push(v)
+    }
+    return out
+  }
+  const obstaclesForConnection = (extraNodes: ReadonlyArray<SceneNodeLike | undefined | null>) => {
+    const skip = new Set<string>()
+    if (draft.mepSourceNodeId) skip.add(draft.mepSourceNodeId)
+    if (draft.furnishingSourceId) skip.add(draft.furnishingSourceId)
+    for (const id of extractSourceIds(nodes[draft.id])) skip.add(id)
+    for (const en of extraNodes) {
+      for (const id of extractSourceIds(en)) skip.add(id)
+    }
+    return skip.size > 0 ? rawObstacles.filter((o) => !skip.has(o.nodeId)) : rawObstacles
+  }
+  const radiusForTradeSize = (ts: ConduitTradeSize): number =>
+    Math.max(0.015, (CONDUIT_OUTER_DIAMETER_M[ts] ?? 0.03) / 2)
   const levelHeight = resolveLevelHeightM(nodes, levelId)
   const effectiveChaseY = round3(Math.min(options.preferredChaseY ?? 2.55, levelHeight - 0.06))
 
   const existingDevices = all.filter((n) => n.type === 'electrical:device')
   const panelDevices = existingDevices.filter((d) => d.panelId === panelNode.id)
+  const existingPanelRuns = all.filter(
+    (n) => n.type === 'electrical:conduit-run' && n.panelId === panelNode.id,
+  )
   const panelVoltageSystem: VoltageSystem =
     panelNode.voltageSystem === '120/208V-3P' || panelNode.voltageSystem === '277/480V-3P'
       ? panelNode.voltageSystem
@@ -6120,13 +6714,14 @@ export function planDeviceAutoConnection(
       if (cktHasGfci) return false
       return true
     }
-    if (
-      (draft.gfciProtected ||
-        targetIsWet ||
-        draft.deviceKind === 'gfci' ||
-        draft.deviceKind === 'weatherproof-gfci') &&
-      cktPeers.some((p) => p.deviceKind === 'smoke-co')
-    ) {
+    const wouldRequireGfci =
+      draft.gfciProtected === true ||
+      draft.deviceKind === 'gfci' ||
+      draft.deviceKind === 'weatherproof-gfci' ||
+      (draft.gfciProtected === undefined &&
+        AUTO_GFCI_OUTLET_KINDS.has(draft.deviceKind) &&
+        targetIsWet)
+    if (wouldRequireGfci && cktPeers.some((p) => p.deviceKind === 'smoke-co')) {
       return false
     }
 
@@ -6230,9 +6825,12 @@ export function planDeviceAutoConnection(
     ) as WireGauge
     const minAmpGauge: WireGauge = minWireGaugeForBreakerAmps(cktBreakerAmps)
     const baseWireGauge = largerGauge(anchorGauge, minAmpGauge)
-    const route = routeElectricalRun(anchorPos, draft.position, obstacles, {
+    const hopObs = obstaclesForConnection([anchorDevice])
+    const baseRadiusM = radiusForTradeSize('3/4"')
+    let route = routeElectricalRun(anchorPos, draft.position, hopObs, {
       preferredChaseY: effectiveChaseY,
       clearanceM: 0.05,
+      conduitRadiusM: baseRadiusM,
       walls: routingWalls,
       racewayType,
       wireGauge: baseWireGauge,
@@ -6268,11 +6866,61 @@ export function planDeviceAutoConnection(
       phases: 1,
       maxDropPct: 3.0,
     })
-    const wireGauge = largerGauge(baseWireGauge, vdCheck.recommendedGauge)
+    let wireGauge = largerGauge(baseWireGauge, vdCheck.recommendedGauge)
 
-    const boxFillGauge: BoxFillGauge = clampToBoxFillGauge(wireGauge)
     const isSmokeInterconnect =
       draft.deviceKind === 'smoke-co' && anchorDevice.deviceKind === 'smoke-co'
+    const hopTotalConductors = isSmokeInterconnect ? 4 : 3
+    let tradeSize: ConduitTradeSize = '3/4"'
+    if (racewayType === 'emt' || racewayType === 'pvc-40' || racewayType === 'rmc') {
+      const fill = calculateConduitFill({
+        conduitType: racewayType,
+        tradeSize: '3/4"',
+        conductors: [{ gauge: wireGauge, count: hopTotalConductors }],
+        lengthInches: route.routedLengthM * METERS_TO_FEET * 12,
+      })
+      if (!fill.compliant) tradeSize = fill.recommendedTradeSize
+      const finalHopRadiusM = radiusForTradeSize(tradeSize)
+      if (tradeSize !== '3/4"' && tradeSize !== '1/2"' && finalHopRadiusM > baseRadiusM) {
+        const prevLenIn = route.routedLengthM * METERS_TO_FEET * 12
+        const prevGauge = wireGauge
+        route = routeElectricalRun(anchorPos, draft.position, hopObs, {
+          preferredChaseY: effectiveChaseY,
+          clearanceM: 0.05,
+          conduitRadiusM: finalHopRadiusM,
+          walls: routingWalls,
+          racewayType,
+          wireGauge,
+          cavities,
+          nodes,
+          levelId,
+          interiorPolygons: interiorZonePolygons,
+          outdoorPolygons: outdoorZonePolygons,
+        })
+        const vdRecheck = calculateVoltageDrop({
+          wireGauge,
+          material: 'cu',
+          loadAmps: cktLoadAmps,
+          oneWayLengthFt: existingCktLengthFt + route.routedLengthFt,
+          voltage,
+          phases: 1,
+          maxDropPct: 3.0,
+        })
+        wireGauge = largerGauge(wireGauge, vdRecheck.recommendedGauge)
+        const nextLenIn = route.routedLengthM * METERS_TO_FEET * 12
+        if (wireGauge !== prevGauge || (prevLenIn <= 24) !== (nextLenIn <= 24)) {
+          const fill2 = calculateConduitFill({
+            conduitType: racewayType,
+            tradeSize: '3/4"',
+            conductors: [{ gauge: wireGauge, count: hopTotalConductors }],
+            lengthInches: nextLenIn,
+          })
+          tradeSize = fill2.compliant ? '3/4"' : fill2.recommendedTradeSize
+        }
+      }
+    }
+
+    const boxFillGauge: BoxFillGauge = clampToBoxFillGauge(wireGauge)
     const newConductorCount = isSmokeInterconnect ? 3 : 2 // 14/3 interconnect vs 14/2 branch end-of-line
     let newBoxType = draft.boxType
     const newBoxCheck = calculateBoxFill({
@@ -6304,17 +6952,18 @@ export function planDeviceAutoConnection(
       patch: { conductorCount: nextCond, boxType: nextAnchorBox },
     }
 
-    let tradeSize: ConduitTradeSize = '3/4"'
-    if (racewayType === 'emt' || racewayType === 'pvc-40' || racewayType === 'rmc') {
-      const fill = calculateConduitFill({
-        conduitType: racewayType,
-        tradeSize: '3/4"',
-        conductors: [{ gauge: wireGauge, count: isSmokeInterconnect ? 4 : 3 }],
-        lengthInches: route.routedLengthM * METERS_TO_FEET * 12,
-      })
-      if (!fill.compliant) tradeSize = fill.recommendedTradeSize
-    }
-
+    const joinedProt = resolveScopedDeviceProtection({
+      deviceKind: draft.deviceKind,
+      occupancy,
+      poles: 1,
+      breakerAmps: cktBreakerAmps,
+      explicitGfci: draft.gfciProtected,
+      explicitAfci: draft.afciProtected,
+      isWetZone: targetIsWet,
+      isHabitableAfciZone: targetIsAfci,
+      anchorGfci: anchorDevice.gfciProtected === true,
+      anchorAfci: anchorDevice.afciProtected === true,
+    })
     const anchorName = (typeof anchorDevice.name === 'string' && anchorDevice.name) || anchorDevice.id
     return {
       mode: 'joined-existing-run',
@@ -6322,11 +6971,8 @@ export function planDeviceAutoConnection(
       circuitNumber: ckt,
       breakerAmps: cktBreakerAmps,
       wireGauge,
-      gfciProtected:
-        draft.deviceKind === 'smoke-co'
-          ? false
-          : draft.gfciProtected || anchorDevice.gfciProtected === true || targetIsWet,
-      afciProtected: draft.afciProtected || anchorDevice.afciProtected === true || targetIsAfci,
+      gfciProtected: joinedProt.gfciProtected,
+      afciProtected: joinedProt.afciProtected,
       boxType: newBoxType,
       conductorCount: newConductorCount,
       roomName: targetZone?.name ?? null,
@@ -6346,7 +6992,7 @@ export function planDeviceAutoConnection(
         tradeSize,
         wireGauge,
         currentCarryingCount: 2,
-        totalConductorCount: isSmokeInterconnect ? 4 : 3,
+        totalConductorCount: hopTotalConductors,
         loadAmps: Math.max(1, Math.round((draft.loadVa / voltage) * 100) / 100),
         continuous: draft.continuous,
         voltage,
@@ -6374,11 +7020,28 @@ export function planDeviceAutoConnection(
     Math.max(4, Math.ceil((typeof panelNode.spaces === 'number' ? panelNode.spaces : 40) / 2) * 2),
   )
   const occupiedSlots = new Set<number>()
+  const threePhasePanel = isThreePhaseSystem(panelVoltageSystem)
   for (const p of panelDevices) {
     const c = typeof p.circuitNumber === 'number' && p.circuitNumber >= 1 ? Math.floor(p.circuitNumber) : 0
     if (c <= 0) continue
-    const pPoles = p.poles === 3 ? 3 : p.poles === 2 ? 2 : 1
+    const pPoles = p.poles === 3 ? (threePhasePanel ? 3 : 2) : p.poles === 2 ? 2 : 1
     for (let k = 0; k < pPoles; k++) occupiedSlots.add(c + k * 2)
+  }
+  for (const r of existingPanelRuns) {
+    const c = typeof r.circuitNumber === 'number' && r.circuitNumber >= 1 ? Math.floor(r.circuitNumber) : 0
+    if (c <= 0) continue
+    const targetDev = typeof r.targetDeviceId === 'string' ? nodes[r.targetDeviceId] : undefined
+    const rPoles =
+      r.poles === 3 || r.phases === 3 || targetDev?.poles === 3
+        ? threePhasePanel
+          ? 3
+          : 2
+        : r.poles === 2 ||
+            targetDev?.poles === 2 ||
+            (typeof r.voltage === 'number' && r.voltage > vLN + 20)
+          ? 2
+          : 1
+    for (let k = 0; k < rPoles; k++) occupiedSlots.add(c + k * 2)
   }
   let explicitCktSafe = false
   if (draft.circuitNumber !== undefined && draft.circuitNumber >= 1) {
@@ -6394,7 +7057,7 @@ export function planDeviceAutoConnection(
   }
   const ckt = explicitCktSafe
     ? Math.floor(draft.circuitNumber!)
-    : pickPhaseBalancedCircuit(panelNode, panelDevices, draft.poles, draft.loadVa)
+    : pickPhaseBalancedCircuit(panelNode, panelDevices, draft.poles, draft.loadVa, existingPanelRuns)
 
   const panelPos: Vec3 = Array.isArray(panelNode.position)
     ? [Number(panelNode.position[0]), Number(panelNode.position[1]), Number(panelNode.position[2])]
@@ -6402,19 +7065,7 @@ export function planDeviceAutoConnection(
   const panelHeight = typeof panelNode.height === 'number' ? panelNode.height : 0.92
   const panelTopPt: Vec3 = [panelPos[0], panelPos[1] + panelHeight / 2, panelPos[2]]
 
-  const route = routeElectricalRun(panelTopPt, draft.position, obstacles, {
-    preferredChaseY: effectiveChaseY,
-    clearanceM: 0.05,
-    walls: routingWalls,
-    racewayType,
-    wireGauge: largerGauge(draft.wireGauge, minWireGaugeForBreakerAmps(breakerAmps)),
-    cavities,
-    nodes,
-    levelId,
-    interiorPolygons: interiorZonePolygons,
-    outdoorPolygons: outdoorZonePolygons,
-  })
-
+  const hrObs = obstaclesForConnection([panelNode])
   const ccc = draft.poles === 3 ? 3 : 2
   const totalConductors = draft.poles === 3 ? 4 : 3
   const loadAmps = Math.max(
@@ -6431,6 +7082,22 @@ export function planDeviceAutoConnection(
     continuousLoad: draft.continuous,
     breakerAmps,
   })
+  const baseHrWireGauge = largerGauge(draft.wireGauge, largerGauge(ampGauge, minWireGaugeForBreakerAmps(breakerAmps)))
+  const baseHrRadiusM = radiusForTradeSize('3/4"')
+  let route = routeElectricalRun(panelTopPt, draft.position, hrObs, {
+    preferredChaseY: effectiveChaseY,
+    clearanceM: 0.05,
+    conduitRadiusM: baseHrRadiusM,
+    walls: routingWalls,
+    racewayType,
+    wireGauge: baseHrWireGauge,
+    cavities,
+    nodes,
+    levelId,
+    interiorPolygons: interiorZonePolygons,
+    outdoorPolygons: outdoorZonePolygons,
+  })
+
   const vdCheck = calculateVoltageDrop({
     wireGauge: ampGauge,
     material: 'cu',
@@ -6440,7 +7107,7 @@ export function planDeviceAutoConnection(
     phases,
     maxDropPct: 3.0,
   })
-  const wireGauge = largerGauge(draft.wireGauge, largerGauge(ampGauge, vdCheck.recommendedGauge))
+  let wireGauge = largerGauge(baseHrWireGauge, vdCheck.recommendedGauge)
 
   let tradeSize: ConduitTradeSize = '3/4"'
   if (racewayType === 'emt' || racewayType === 'pvc-40' || racewayType === 'rmc') {
@@ -6451,6 +7118,61 @@ export function planDeviceAutoConnection(
       lengthInches: route.routedLengthM * METERS_TO_FEET * 12,
     })
     if (!fill.compliant) tradeSize = fill.recommendedTradeSize
+    let finalHrRadiusM = radiusForTradeSize(tradeSize)
+    if (tradeSize !== '3/4"' && tradeSize !== '1/2"' && finalHrRadiusM > baseHrRadiusM) {
+      const prevLenIn = route.routedLengthM * METERS_TO_FEET * 12
+      const prevGauge = wireGauge
+      route = routeElectricalRun(panelTopPt, draft.position, hrObs, {
+        preferredChaseY: effectiveChaseY,
+        clearanceM: 0.05,
+        conduitRadiusM: finalHrRadiusM,
+        walls: routingWalls,
+        racewayType,
+        wireGauge,
+        cavities,
+        nodes,
+        levelId,
+        interiorPolygons: interiorZonePolygons,
+        outdoorPolygons: outdoorZonePolygons,
+      })
+      const vdRecheck = calculateVoltageDrop({
+        wireGauge,
+        material: 'cu',
+        loadAmps,
+        oneWayLengthFt: route.routedLengthFt,
+        voltage,
+        phases,
+        maxDropPct: 3.0,
+      })
+      wireGauge = largerGauge(wireGauge, vdRecheck.recommendedGauge)
+      const nextLenIn = route.routedLengthM * METERS_TO_FEET * 12
+      if (wireGauge !== prevGauge || (prevLenIn <= 24) !== (nextLenIn <= 24)) {
+        const fill2 = calculateConduitFill({
+          conduitType: racewayType,
+          tradeSize: '3/4"',
+          conductors: [{ gauge: wireGauge, count: totalConductors }],
+          lengthInches: nextLenIn,
+        })
+        tradeSize = fill2.compliant ? '3/4"' : fill2.recommendedTradeSize
+        const updatedRad = radiusForTradeSize(tradeSize)
+        if (updatedRad > finalHrRadiusM) {
+          finalHrRadiusM = updatedRad
+          route = routeElectricalRun(panelTopPt, draft.position, hrObs, {
+            preferredChaseY: effectiveChaseY,
+            clearanceM: 0.05,
+            conduitRadiusM: finalHrRadiusM,
+            walls: routingWalls,
+            racewayType,
+            wireGauge,
+            cavities,
+            nodes,
+            levelId,
+            interiorPolygons: interiorZonePolygons,
+            outdoorPolygons: outdoorZonePolygons,
+          })
+        }
+      }
+    }
   }
 
   const boxFillGauge: BoxFillGauge = clampToBoxFillGauge(wireGauge)
@@ -6465,6 +7187,16 @@ export function planDeviceAutoConnection(
   })
   if (!newBoxCheck.compliant) newBoxType = newBoxCheck.recommendedBoxType
 
+  const hrProt = resolveScopedDeviceProtection({
+    deviceKind: draft.deviceKind,
+    occupancy,
+    poles: draft.poles,
+    breakerAmps,
+    explicitGfci: draft.gfciProtected,
+    explicitAfci: draft.afciProtected,
+    isWetZone: targetIsWet,
+    isHabitableAfciZone: targetIsAfci,
+  })
   const panelName = (typeof panelNode.name === 'string' && panelNode.name) || panelNode.id
   const roomSuffix = targetZone ? ` (${targetZone.name})` : ''
   return {
@@ -6473,11 +7205,8 @@ export function planDeviceAutoConnection(
     circuitNumber: ckt,
     breakerAmps,
     wireGauge,
-    gfciProtected:
-      draft.deviceKind === 'smoke-co'
-        ? Boolean(draft.gfciProtected)
-        : draft.gfciProtected || targetIsWet,
-    afciProtected: draft.afciProtected || targetIsAfci,
+    gfciProtected: hrProt.gfciProtected,
+    afciProtected: hrProt.afciProtected,
     boxType: newBoxType,
     conductorCount: newConductorCount,
     roomName: targetZone?.name ?? null,

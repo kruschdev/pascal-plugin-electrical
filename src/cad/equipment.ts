@@ -1021,7 +1021,7 @@ function dedupeConsecutivePoints(points: Vector3[], eps = 1e-4): Vector3[] {
   return out
 }
 
-function buildFilletedCurvePath(rawPoints: Vector3[], bendRadius: number): CurvePath<Vector3> {
+export function buildFilletedCurvePath(rawPoints: Vector3[], bendRadius: number): CurvePath<Vector3> {
   const curve = new CurvePath<Vector3>()
   const points = dedupeConsecutivePoints(rawPoints)
   if (points.length < 2) return curve
@@ -1042,23 +1042,47 @@ function buildFilletedCurvePath(rawPoints: Vector3[], bendRadius: number): Curve
     const lenOut = vOut.length()
     if (lenIn < 1e-4 || lenOut < 1e-4) continue
 
+    const uIn = vIn.divideScalar(lenIn)
+    const uOut = vOut.divideScalar(lenOut)
+    const dot = uIn.dot(uOut)
+    if (dot > 0.9995) {
+      const chord = new Vector3().subVectors(next, cursor)
+      const chordLen = chord.length()
+      const lateralDev =
+        chordLen < 1e-4
+          ? curr.distanceTo(cursor)
+          : new Vector3().subVectors(curr, cursor).cross(chord).length() / chordLen
+      if (lateralDev > 1e-4 && cursor.distanceTo(curr) > 1e-4) {
+        curve.add(new LineCurve3(cursor.clone(), curr.clone()))
+        cursor = curr.clone()
+      }
+      continue
+    }
+    if (dot < -0.98) {
+      if (cursor.distanceTo(curr) > 1e-4) {
+        curve.add(new LineCurve3(cursor.clone(), curr.clone()))
+        cursor = curr.clone()
+      }
+      continue
+    }
+
     const r = Math.min(bendRadius, lenIn * 0.42, lenOut * 0.42)
-    const startBend = curr.clone().addScaledVector(vIn.normalize(), -r)
-    const endBend = curr.clone().addScaledVector(vOut.normalize(), r)
+    const startBend = curr.clone().addScaledVector(uIn, -r)
+    const endBend = curr.clone().addScaledVector(uOut, r)
 
     if (cursor.distanceTo(startBend) > 1e-4) {
-      curve.add(new LineCurve3(cursor, startBend))
-      cursor = startBend
+      curve.add(new LineCurve3(cursor.clone(), startBend))
+      cursor = startBend.clone()
     }
     if (startBend.distanceTo(endBend) > 1e-4) {
       curve.add(new QuadraticBezierCurve3(startBend, curr.clone(), endBend))
-      cursor = endBend
+      cursor = endBend.clone()
     }
   }
 
   const last = points[points.length - 1]!
   if (cursor.distanceTo(last) > 1e-4) {
-    curve.add(new LineCurve3(cursor, last))
+    curve.add(new LineCurve3(cursor.clone(), last.clone()))
   }
   return curve
 }

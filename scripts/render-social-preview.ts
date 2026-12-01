@@ -216,8 +216,7 @@ const html = `<!doctype html>
     <div class="stats">
       <div class="stat"><div class="num amber">50</div><div class="lbl">MIT 3D CAD .glb Models</div></div>
       <div class="stat"><div class="num sky">25</div><div class="lbl">Live Equipment Kinds</div></div>
-      <!-- Updated from 64/64; finalize exact passing test count after new audit tests land -->
-      <div class="stat"><div class="num emerald">83/83</div><div class="lbl">NEC &amp; CAD Tests</div></div>
+      <div class="stat"><div class="num emerald">161/161</div><div class="lbl">NEC &amp; CAD Tests</div></div>
     </div>
     <div class="tags">
       <span class="tag">Bones 16&quot; OC Stud-Snap</span>
@@ -247,25 +246,37 @@ const html = `<!doctype html>
 </html>`
 
 const tmpHtml = path.join(os.tmpdir(), 'pascal_electrical_social_preview.html')
-fs.writeFileSync(tmpHtml, html)
-
-const chromeBin = process.env.CHROME_BIN || '/usr/bin/google-chrome'
-const proc = Bun.spawn(
-  [
-    chromeBin,
-    '--headless=new',
-    '--no-sandbox',
-    '--disable-gpu-sandbox',
-    '--window-size=1280,640',
-    `--screenshot=${outImg}`,
-    `file://${tmpHtml}`,
-  ],
-  { stdout: 'ignore', stderr: 'pipe' },
-)
-const code = await proc.exited
-fs.rmSync(tmpHtml, { force: true })
+const chromeBin = process.env.CHROME_BIN ?? '/usr/bin/google-chrome'
+const angleBackend = process.env.CHROME_ANGLE ?? 'gl-egl'
+let proc: Bun.Subprocess<'ignore', 'ignore', 'pipe'> | null = null
+let code = 1
+let stderrText = ''
+try {
+  fs.writeFileSync(tmpHtml, html)
+  proc = Bun.spawn(
+    [
+      chromeBin,
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu-sandbox',
+      '--use-gl=angle',
+      `--use-angle=${angleBackend}`,
+      '--window-size=1280,640',
+      `--screenshot=${outImg}`,
+      `file://${tmpHtml}`,
+    ],
+    { stdout: 'ignore', stderr: 'pipe' },
+  )
+  code = await proc.exited
+  stderrText = await new Response(proc.stderr).text()
+} finally {
+  try {
+    proc?.kill('SIGKILL')
+  } catch {}
+  fs.rmSync(tmpHtml, { force: true })
+}
 if (code !== 0 || !fs.existsSync(outImg)) {
-  console.error('Social preview render failed:', await new Response(proc.stderr).text())
+  console.error('Social preview render failed:', stderrText)
   process.exit(1)
 }
 console.log(`Rendered social preview (${Math.round(fs.statSync(outImg).size / 1024)} KB) at ${outImg}`)

@@ -236,7 +236,6 @@ export const electricalTransformerRenderDefinition: NodeDefinition<typeof Electr
       n.width,
       n.depth,
       n.height,
-      n.kvaRating,
       n.primaryVoltage,
       n.secondaryVoltage,
       n.nemaRating,

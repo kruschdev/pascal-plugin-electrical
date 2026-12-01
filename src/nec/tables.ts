@@ -524,6 +524,22 @@ export function clampToBoxFillGauge(gauge: string | undefined): BoxFillGauge {
   return '12'
 }
 
+/**
+ * Supply/interconnect/protective device kinds that backfeed or switch power rather than consuming
+ * bus load (excluded from consumed panel VA / phase VA / bus overload checks while keeping their breaker row).
+ */
+export const NON_CONSUMING_SUPPLY_DEVICE_KINDS: ReadonlySet<string> = new Set<string>([
+  'solar-inverter',
+  'generator-inlet',
+  'transfer-switch',
+  'rapid-shutdown',
+  'spd',
+])
+
+export function isNonConsumingSupplyDeviceKind(deviceKind: unknown): boolean {
+  return typeof deviceKind === 'string' && NON_CONSUMING_SUPPLY_DEVICE_KINDS.has(deviceKind)
+}
+
 /** Format a wire gauge cleanly (`#12 AWG` vs `300kcmil` without `#` or `AWG`). */
 export function formatWireGauge(gauge: string): string {
   return gauge.includes('kcmil') ? gauge : `#${gauge} AWG`

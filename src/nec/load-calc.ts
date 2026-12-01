@@ -21,7 +21,7 @@ import {
   nextStandardService,
   round2,
 } from './tables'
-import { recommendWireGauge } from './sizing'
+import { minimumConduitSize, recommendWireGauge } from './sizing'
 
 const safeNonNeg = (v: number | undefined): number =>
   typeof v === 'number' && Number.isFinite(v) ? Math.max(0, v) : 0
@@ -366,8 +366,19 @@ export function calculateResidentialLoad(input: ResidentialLoadInput): Residenti
   const recommendedWireGauge =
     resSpec !== undefined
       ? resSpec[material]
-      : recommendWireGauge({ material, loadAmps: totalAmpsAt240V, terminalRating: '75C' })
-  const recommendedConduit = resSpec?.conduit ?? '3"'
+      : recommendWireGauge({
+          material,
+          loadAmps: totalAmpsAt240V,
+          terminalRating: '75C',
+          breakerAmps: minimumServiceAmps,
+        })
+  const recommendedConduit =
+    resSpec?.conduit ??
+    minimumConduitSize({
+      conduitType: 'EMT',
+      conductors: [{ gauge: recommendedWireGauge, count: 3 }],
+    }) ??
+    '4"'
 
   let solarBusbarCheck: ResidentialLoadResult['solarBusbarCheck']
   const proposedSolar = safeNonNeg(input.solarBackfeedAmps)
@@ -525,6 +536,7 @@ export function calculateCommercialLoad(input: CommercialLoadInput): CommercialL
     material: input.conductorMaterial ?? 'cu',
     loadAmps: lineCurrentAmps,
     terminalRating: '75C',
+    breakerAmps: minimumServiceAmps,
   })
 
   return {
@@ -743,7 +755,11 @@ export function calculateSceneLoad(
           ? 'evse'
           : isWaterHeaterName
             ? 'fixed'
-            : metaCat === 'hvac-heating' || metaCat === 'hvac-cooling' || metaCat === 'heat-pump'
+            : metaCat === 'range' ||
+                metaCat === 'dryer' ||
+                metaCat === 'hvac-heating' ||
+                metaCat === 'hvac-cooling' ||
+                metaCat === 'heat-pump'
               ? metaCat
               : metaCat === 'fixed' || metaCat === 'appliance' || metaCat === 'motor'
                 ? 'fixed'

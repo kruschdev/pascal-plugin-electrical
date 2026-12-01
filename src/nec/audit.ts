@@ -58,6 +58,7 @@ import {
 } from './sizing'
 import {
   type BoxType,
+  CONDUIT_OUTER_DIAMETER_M,
   type ConduitTradeSize,
   type ConductorMaterial,
   INCHES_TO_METERS,
@@ -70,6 +71,7 @@ import {
   type WorkingSpaceCondition,
   clampToBoxFillGauge,
   clampToBranchWireGauge,
+  formatWireGauge,
   getWorkingClearance110_26,
   isZeroYokeDeviceKind,
   round2,
@@ -255,6 +257,74 @@ export function getEquipmentSpacePrisms(
   return { workingPrism, dedicatedOverheadPrism, depthIn: clearance.depthIn }
 }
 
+const PLANT_MATURITY_SCALE_MAP: Readonly<Record<string, number>> = {
+  sapling: 0.55,
+  juvenile: 0.78,
+  mature: 1.0,
+  specimen: 1.28,
+}
+
+export const WORKING_SPACE_OBSTRUCTION_NODE_TYPES: ReadonlySet<string> = new Set([
+  'item',
+  'procedural-item',
+  'cabinet',
+  'catalog:sku-item',
+  'furnishings:item',
+  'furnishings:electronics',
+  'furnishings:plant',
+  'hvac-equipment',
+  'hvac:equipment',
+  'hvac:plenum',
+  'plumbing:equipment',
+  'plumbing:manifold',
+  'plumbing:fixture',
+  'column',
+  'structural:column',
+  'electrical:transformer',
+])
+
+export function isFloorCoveringObstruction(
+  node: SceneNodeLike,
+  box?: Aabb3 | null,
+): boolean {
+  const meta =
+    node.metadata && typeof node.metadata === 'object'
+      ? (node.metadata as Record<string, unknown>)
+      : null
+  if (node.isFloorCovering === true || meta?.isFloorCovering === true) return true
+  const itemKind = String(node.itemKind ?? '').toLowerCase()
+  if (
+    itemKind.startsWith('area-rug-') ||
+    itemKind.startsWith('vent-grate-floor') ||
+    itemKind === 'doormat-coir' ||
+    itemKind.startsWith('runner-rug')
+  ) {
+    return true
+  }
+  const recipeId = String(node.customRecipeId ?? meta?.recipeId ?? '').toLowerCase()
+  if (
+    /^surfaces-.*floor/.test(recipeId) ||
+    recipeId.startsWith('area-rug-') ||
+    recipeId.startsWith('vent-grate-floor')
+  ) {
+    return true
+  }
+  const pos = toVec3(node.position)
+  const y = pos ? pos[1] : 0
+  if (y <= 0.05) {
+    if (
+      (typeof node.heightM === 'number' && Number.isFinite(node.heightM) && node.heightM <= 0.05) ||
+      (typeof node.height === 'number' && Number.isFinite(node.height) && node.height <= 0.05)
+    ) {
+      return true
+    }
+    if (box && box.min[1] <= 0.05 && box.max[1] - box.min[1] <= 0.05) {
+      return true
+    }
+  }
+  return false
+}
+
 export function extractObstructionBox(node: SceneNodeLike): Aabb3 | null {
   const pos = toVec3(node.position)
   if (!pos) return null
@@ -334,12 +404,62 @@ export function extractObstructionBox(node: SceneNodeLike): Aabb3 | null {
     return getHvacEquipmentBox(node)
   }
 
-  const dims: Vec3 = explicitDims ?? [
-    typeof node.width === 'number' ? node.width : 0.6,
-    typeof node.height === 'number' ? node.height : 0.9,
-    typeof node.depth === 'number' ? node.depth : 0.6,
+  const meta =
+    node.metadata && typeof node.metadata === 'object'
+      ? (node.metadata as Record<string, unknown>)
+      : null
+  const rawMm = toVec3(node.customDimensionsMm) ?? toVec3(meta?.dimensionsMm)
+  const mmDims: Vec3 | null =
+    rawMm && rawMm[0] > 0 && rawMm[1] > 0 && rawMm[2] > 0
+      ? [rawMm[0] / 1000, rawMm[1] / 1000, rawMm[2] / 1000]
+      : null
+  const numOpt = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null
+  const numNonNegOpt = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null
+  const metricW = numOpt(node.widthM) ?? numOpt(node.width)
+  const metricH = numNonNegOpt(node.heightM) ?? numNonNegOpt(node.height)
+  const metricD = numOpt(node.depthM) ?? numOpt(node.depth)
+
+  if (node.type === 'furnishings:plant') {
+    const maturityScale =
+      typeof node.maturity === 'string'
+        ? (PLANT_MATURITY_SCALE_MAP[node.maturity] ?? 1.0)
+        : 1.0
+    const rawPlantH = metricH !== null ? metricH : 1.2
+    const scaledPlantH = rawPlantH * maturityScale
+    if (rawPlantH <= 0.15 || scaledPlantH <= 0.15) return null
+    const rawCanopyR = numOpt(node.canopyRadiusM)
+    const canopySpan =
+      rawCanopyR !== null
+        ? rawCanopyR * 2 * maturityScale
+        : (metricW ?? 0.6) * maturityScale
+    const plantDepth =
+      rawCanopyR !== null
+        ? canopySpan
+        : (metricD ?? 0.6) * maturityScale
+    const plantDims: Vec3 = explicitDims ?? mmDims ?? [canopySpan, scaledPlantH, plantDepth]
+    const hw = plantDims[0]! / 2
+    const hd = plantDims[2]! / 2
+    return {
+      min: [x - hw, y, z - hd],
+      max: [x + hw, y + plantDims[1]!, z + hd],
+    }
+  }
+
+  const dims: Vec3 = explicitDims ?? mmDims ?? [
+    metricW ?? 0.6,
+    metricH ?? 0.9,
+    metricD ?? 0.6,
   ]
-  const rot = typeof node.rotation === 'number' && Number.isFinite(node.rotation) ? node.rotation : 0
+  const rot =
+    typeof node.rotation === 'number' && Number.isFinite(node.rotation)
+      ? node.rotation
+      : Array.isArray(node.rotation) &&
+          typeof node.rotation[1] === 'number' &&
+          Number.isFinite(node.rotation[1])
+        ? node.rotation[1]
+        : 0
   const cos = Math.abs(Math.cos(rot))
   const sin = Math.abs(Math.sin(rot))
   const hw = (dims[0]! * cos + dims[2]! * sin) / 2
@@ -428,7 +548,7 @@ export const NON_FIXTURE_ITEM_PATTERN =
   /\b(rugs?|mats?|bathmats?|carpets?|curtains?|towels?|mirrors?|soaps?|cadd(?:y|ies)|racks?|holders?|shel(?:f|ves)|stools?|bench(?:es)?|chairs?|tables?|plants?|lamps?|art|frames?|posters?|pillows?|blankets?|beds?|sofas?|couch(?:es)?|desks?|books?|tvs?|monitors?|speakers?)\b/i
 
 const FIXTURE_ACCESSORY_PATTERN =
-  /\b(bath|tub|shower|sink|stove|range|oven)\s+(rugs?|mats?|bathmats?|curtains?|towels?|cadd(?:y|ies)|racks?|holders?|shel(?:f|ves)|lamps?)\b/i
+  /\b(bath|tub|shower|sink|stove|range|oven)\s+(rugs?|mats?|bathmats?|curtains?|towels?|cadd(?:y|ies)|racks?|holders?|shel(?:f|ves)|lamps?|hoods?)\b/i
 
 const TUB_SHOWER_FIXTURE_PATTERN = /bath.?tub|\btub\b|shower/i
 const STOVE_FIXTURE_PATTERN = /\bstove\b|\brange\b|\bcooktop\b|\boven\b/i
@@ -453,21 +573,61 @@ function zoneDescriptorOf(zone: SceneNodeLike | null | undefined): string {
   return parts.join(' ').toLowerCase()
 }
 
-export function isNonFixtureItem(node: SceneNodeLike): boolean {
-  if (node.type === 'plumbing:fixture' || node.type === 'cabinet') return false
+function isCabinetNodeOrRecipe(node: SceneNodeLike): boolean {
+  if (node.type === 'cabinet') return true
   const asset =
     node.asset && typeof node.asset === 'object'
       ? (node.asset as Record<string, unknown>)
       : null
-  const nameText = [node.name, asset?.name]
+  const meta =
+    node.metadata && typeof node.metadata === 'object'
+      ? (node.metadata as Record<string, unknown>)
+      : null
+  const recipe = String(node.customRecipeId ?? meta?.recipeId ?? '').toLowerCase()
+  const trade = String(node.customTrade ?? meta?.trade ?? '').toLowerCase()
+  if (recipe.startsWith('cabinet-') || trade === 'cabinetry' || trade === 'cabinets') {
+    return true
+  }
+  const label = [
+    node.name,
+    node.category,
+    meta?.category,
+    meta?.subcategory,
+    asset?.name,
+    asset?.category,
+  ]
+    .filter((p): p is string => typeof p === 'string')
+    .join(' ')
+  return /\bcabinet(s|ry)?\b/i.test(label)
+}
+
+export function isNonFixtureItem(node: SceneNodeLike): boolean {
+  if (node.type === 'plumbing:fixture') return false
+  const asset =
+    node.asset && typeof node.asset === 'object'
+      ? (node.asset as Record<string, unknown>)
+      : null
+  const meta =
+    node.metadata && typeof node.metadata === 'object'
+      ? (node.metadata as Record<string, unknown>)
+      : null
+  const isCabinet = isCabinetNodeOrRecipe(node)
+  const nameText = [node.name, asset?.name, node.customRecipeId, meta?.recipeId]
     .filter((p): p is string => typeof p === 'string')
     .join(' ')
     .replace(/[-_/]+/g, ' ')
+  if (node.type === 'cabinet') {
+    if (TUB_SHOWER_FIXTURE_PATTERN.test(nameText) || SINK_FIXTURE_PATTERN.test(nameText)) {
+      return false
+    }
+    if (STOVE_FIXTURE_PATTERN.test(nameText)) return true
+    return false
+  }
   if (
     nameText.length > 0 &&
     NON_FIXTURE_ITEM_PATTERN.test(nameText) &&
     !TUB_SHOWER_FIXTURE_PATTERN.test(nameText) &&
-    !STOVE_FIXTURE_PATTERN.test(nameText) &&
+    !(STOVE_FIXTURE_PATTERN.test(nameText) && !isCabinet) &&
     !SINK_FIXTURE_PATTERN.test(nameText)
   ) {
     return true
@@ -475,6 +635,13 @@ export function isNonFixtureItem(node: SceneNodeLike): boolean {
   const primaryParts: unknown[] = [
     node.name,
     node.category,
+    node.sku,
+    node.customRecipeId,
+    node.customTrade,
+    meta?.recipeId,
+    meta?.trade,
+    meta?.category,
+    meta?.subcategory,
     asset?.name,
     asset?.category,
     asset?.id,
@@ -484,9 +651,12 @@ export function isNonFixtureItem(node: SceneNodeLike): boolean {
     .join(' ')
     .replace(/[-_/]+/g, ' ')
   if (FIXTURE_ACCESSORY_PATTERN.test(primaryText)) return true
+  if (isCabinet && !TUB_SHOWER_FIXTURE_PATTERN.test(primaryText) && !SINK_FIXTURE_PATTERN.test(primaryText)) {
+    return true
+  }
   if (
     TUB_SHOWER_FIXTURE_PATTERN.test(primaryText) ||
-    STOVE_FIXTURE_PATTERN.test(primaryText) ||
+    (STOVE_FIXTURE_PATTERN.test(primaryText) && !isCabinet) ||
     SINK_FIXTURE_PATTERN.test(primaryText)
   ) {
     return false
@@ -499,13 +669,24 @@ function fixtureTextOf(node: SceneNodeLike): string {
     node.asset && typeof node.asset === 'object'
       ? (node.asset as Record<string, unknown>)
       : null
+  const meta =
+    node.metadata && typeof node.metadata === 'object'
+      ? (node.metadata as Record<string, unknown>)
+      : null
   const parts: unknown[] = [
     node.type,
     node.name,
     node.category,
+    node.sku,
+    node.customRecipeId,
+    node.customTrade,
     node.modelId,
     node.assetId,
     node.itemId,
+    meta?.recipeId,
+    meta?.trade,
+    meta?.category,
+    meta?.subcategory,
     asset?.id,
     asset?.name,
     asset?.category,
@@ -525,7 +706,15 @@ export function extractWetFixtures(
 ): WetFixtureRecord[] {
   const wetFixtures: WetFixtureRecord[] = []
   for (const n of Object.values(nodes)) {
-    if (n.type !== 'item' && n.type !== 'procedural-item' && n.type !== 'cabinet' && n.type !== 'plumbing:fixture') continue
+    if (
+      n.type !== 'item' &&
+      n.type !== 'procedural-item' &&
+      n.type !== 'cabinet' &&
+      n.type !== 'plumbing:fixture' &&
+      n.type !== 'catalog:sku-item'
+    ) {
+      continue
+    }
     if (levelId && !belongsToLevel(nodes, n, levelId)) continue
     const box = extractObstructionBox(n)
     if (!box) continue
@@ -553,7 +742,7 @@ export function extractWetFixtures(
     const txt = fixtureTextOf(n)
     if (TUB_SHOWER_FIXTURE_PATTERN.test(txt)) {
       wetFixtures.push({ node: n, levelId: fixLevelId, kind: 'tub-shower', box })
-    } else if (STOVE_FIXTURE_PATTERN.test(txt)) {
+    } else if (STOVE_FIXTURE_PATTERN.test(txt) && !isCabinetNodeOrRecipe(n)) {
       wetFixtures.push({ node: n, levelId: fixLevelId, kind: 'stove', box })
     } else if (SINK_FIXTURE_PATTERN.test(txt)) {
       wetFixtures.push({ node: n, levelId: fixLevelId, kind: 'sink', box })
@@ -862,28 +1051,15 @@ export function auditSceneElectrical(
       structuralCeilingY,
     )
 
-    // NEC 110.26(A) Working Space vs same-level furniture / cabinets / HVAC equipment / columns / floor transformers
+    // NEC 110.26(A) Working Space vs same-level furniture / cabinets / plants / HVAC equipment / columns / floor transformers
     for (const other of all) {
       if (other.id === equip.id) continue
       if (!belongsToLevel(nodes, other, equipLevelId)) continue
-      if (
-        other.type !== 'item' &&
-        other.type !== 'procedural-item' &&
-        other.type !== 'cabinet' &&
-        other.type !== 'hvac-equipment' &&
-        other.type !== 'hvac:equipment' &&
-        other.type !== 'hvac:plenum' &&
-        other.type !== 'plumbing:equipment' &&
-        other.type !== 'plumbing:manifold' &&
-        other.type !== 'plumbing:fixture' &&
-        other.type !== 'column' &&
-        other.type !== 'structural:column' &&
-        other.type !== 'electrical:transformer'
-      ) {
+      if (!WORKING_SPACE_OBSTRUCTION_NODE_TYPES.has(other.type)) {
         continue
       }
       const box = extractObstructionBox(other)
-      if (!box) continue
+      if (!box || isFloorCoveringObstruction(other, box)) continue
       if (prismIntersectsAabb(workingPrism, box)) {
         push({
           severity: 'error',
@@ -1813,14 +1989,22 @@ export function auditSceneElectrical(
     for (const endId of [run.fromNodeId, runMeta?.fromNodeId, run.targetDeviceId, run.toNodeId]) {
       if (typeof endId === 'string') {
         const endNode = nodes[endId]
-        const meta = endNode?.metadata as { mepSourceNodeId?: string } | undefined
-        if (typeof meta?.mepSourceNodeId === 'string') selfMepIds.add(meta.mepSourceNodeId)
+        const meta = endNode?.metadata as
+          | { mepSourceNodeId?: string; furnishingSourceId?: string }
+          | undefined
+        if (typeof meta?.mepSourceNodeId === 'string' && meta.mepSourceNodeId.length > 0) {
+          selfMepIds.add(meta.mepSourceNodeId)
+        }
+        if (typeof meta?.furnishingSourceId === 'string' && meta.furnishingSourceId.length > 0) {
+          selfMepIds.add(meta.furnishingSourceId)
+        }
       }
     }
     const levelObs = getObstaclesForLevel(runLevelId)
     const filteredObs =
       selfMepIds.size > 0 ? levelObs.filter((o) => !selfMepIds.has(o.nodeId)) : levelObs
-    const clashes = detectRunTradeClashes(path, filteredObs)
+    const conduitRadiusM = Math.max(0.015, (CONDUIT_OUTER_DIAMETER_M[tradeSize] ?? 0.03) / 2)
+    const clashes = detectRunTradeClashes(path, filteredObs, 0.05, conduitRadiusM)
     for (const clash of clashes) {
       push({
         severity: 'error',
@@ -1948,25 +2132,27 @@ export function auditSceneElectrical(
       continuousLoad,
       breakerAmps: connectedBreakerAmps,
     })
+    const wireGaugeLabel = formatWireGauge(wireGauge)
+    const recAmpGaugeLabel = formatWireGauge(ampResult.recommendedGauge)
     if (!ampResult.compliant) {
       push({
         severity: 'error',
         codeRef: 'NEC 310.16 / 310.15',
         category: 'ampacity',
-        title: `Undersized conductor on ${runName} (#${wireGauge} ${material.toUpperCase()})`,
+        title: `Undersized conductor on ${runName} (${wireGaugeLabel} ${material.toUpperCase()})`,
         message: `Allowable derated ampacity (${ampResult.finalAllowableAmpacity}A) is below required load (${ampResult.requiredAmpacity}A).`,
         nodeIds: [run.id],
-        suggestedFix: `Upsize wireGauge to #${ampResult.recommendedGauge} ${material.toUpperCase()}.`,
+        suggestedFix: `Upsize wireGauge to ${recAmpGaugeLabel} ${material.toUpperCase()}.`,
       })
     } else if (connectedBreakerAmps !== undefined && !ampResult.breakerCompliant) {
       push({
         severity: 'error',
         codeRef: ampResult.smallConductorCapApplied ? 'NEC 240.4(D)' : 'NEC 240.4',
         category: 'ampacity',
-        title: `Over-fused conductor on ${runName} (#${wireGauge} ${material.toUpperCase()} on ${connectedBreakerAmps}A breaker)`,
-        message: `Circuit breaker (${connectedBreakerAmps}A) exceeds maximum OCPD (${ampResult.maxBreakerAmps}A) permitted for #${wireGauge} ${material.toUpperCase()} (allowable ampacity ${ampResult.finalAllowableAmpacity}A).`,
+        title: `Over-fused conductor on ${runName} (${wireGaugeLabel} ${material.toUpperCase()} on ${connectedBreakerAmps}A breaker)`,
+        message: `Circuit breaker (${connectedBreakerAmps}A) exceeds maximum OCPD (${ampResult.maxBreakerAmps}A) permitted for ${wireGaugeLabel} ${material.toUpperCase()} (allowable ampacity ${ampResult.finalAllowableAmpacity}A).`,
         nodeIds: connectedDevId ? [run.id, connectedDevId] : [run.id],
-        suggestedFix: `Upsize wireGauge to #${ampResult.recommendedGauge} ${material.toUpperCase()} or reduce breaker rating to <= ${ampResult.maxBreakerAmps}A.`,
+        suggestedFix: `Upsize wireGauge to ${recAmpGaugeLabel} ${material.toUpperCase()} or reduce breaker rating to <= ${ampResult.maxBreakerAmps}A.`,
       })
     }
 
@@ -1986,7 +2172,7 @@ export function auditSceneElectrical(
           codeRef: 'NEC Chapter 9 Table 1',
           category: 'conduit-fill',
           title: `Conduit overfilled on ${runName} (${fill.actualFillPct}% > ${fill.maxAllowedFillPct}%)`,
-          message: `${totalConductors}x #${wireGauge} THHN in ${tradeSize} ${racewayType.toUpperCase()} reaches ${fill.actualFillPct}% fill (max ${fill.maxAllowedFillPct}%).`,
+          message: `${totalConductors}x ${wireGaugeLabel} THHN in ${tradeSize} ${racewayType.toUpperCase()} reaches ${fill.actualFillPct}% fill (max ${fill.maxAllowedFillPct}%).`,
           nodeIds: [run.id],
           suggestedFix: `Upsize tradeSize to ${fill.recommendedTradeSize} ${racewayType.toUpperCase()}.`,
         })
@@ -2015,7 +2201,7 @@ export function auditSceneElectrical(
           title: `Excessive voltage drop on ${runName} (${vd.voltageDropPct}%)`,
           message: `Actual 3D routed run (${round2(lengthFt)} ft, ${loadAmps}A @ ${voltage}V ${phases}Φ) drops ${vd.voltageDropVolts}V (${vd.voltageDropPct}%, recommended <= 3%).`,
           nodeIds: [run.id],
-          suggestedFix: `Upsize wireGauge to #${vd.recommendedGauge} ${material.toUpperCase()} to stay within 3% voltage drop.`,
+          suggestedFix: `Upsize wireGauge to ${formatWireGauge(vd.recommendedGauge)} ${material.toUpperCase()} to stay within 3% voltage drop.`,
         })
       }
     }
