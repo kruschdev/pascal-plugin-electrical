@@ -3,6 +3,7 @@
  * Pure TypeScript — zero React, Three.js, or LLM dependencies.
  */
 
+import type { PascalBomFragment } from '@kruschdev/pascal-mep-kernel/bom'
 import type { SceneNodeLike } from './load-calc'
 import {
   BOX_UNIT_PRICES_USD,
@@ -17,6 +18,7 @@ import {
   estimatePanelPriceUsd,
   estimateTransformerPriceUsd,
   estimateWireUnitPricePerFtUsd,
+  toElectricalPascalBom,
 } from './pricing'
 import { polylineLengthM, type Vec3 } from './routing'
 import {
@@ -890,4 +892,11 @@ export function buildElectricalTakeoff(
     wireNutBags,
     pricing,
   }
+}
+
+export function buildElectricalPascalBom(
+  nodes: Readonly<Record<string, SceneNodeLike>>,
+  pricingOptions: ElectricalPricingOptions = {},
+): PascalBomFragment {
+  return toElectricalPascalBom(buildElectricalTakeoff(nodes, pricingOptions).pricing)
 }

@@ -3,6 +3,11 @@
  * Pure TypeScript (zero React/Three.js). Supports contractor price-book overrides and labor rate tuning.
  */
 
+import {
+  type BomCostScope,
+  type PascalBomFragment,
+  createBomLine,
+} from '@kruschdev/pascal-mep-kernel/bom'
 import { type ConduitTradeSize, type WireGauge, round2, sanitizeCsvCell } from './tables'
 
 export type ElectricalBomCategory =
@@ -296,4 +301,66 @@ export function formatElectricalBomCsv(
     ].join(','),
   )
   return lines.join('\n')
+}
+
+function resolveElectricalCostScope(item: ElectricalBomLineItem): {
+  readonly costScope: BomCostScope
+  readonly csiMasterFormat?: string
+  readonly dedupeKey?: string
+} {
+  if (item.category === 'panels-gear' || item.category === 'breakers' || item.category === 'solar-backup') {
+    return { costScope: 'assembly' }
+  }
+  if (item.category === 'consumables') {
+    return { costScope: 'consumable' }
+  }
+  if (item.category === 'light-fixtures') {
+    return { costScope: 'allowance' }
+  }
+  if (item.category === 'wiring-devices') {
+    const descLower = item.description.toLowerCase()
+    const skuLower = item.sku.toLowerCase()
+    if (
+      (skuLower.includes('evse') || descLower.includes('evse') || descLower.includes('ev charger')) &&
+      !/\b(?:receptacle|outlet|14-50r|6-50r)\b/.test(descLower)
+    ) {
+      return { costScope: 'allowance', csiMasterFormat: '26 27 19', dedupeKey: 'device:evse' }
+    }
+  }
+  return { costScope: 'rough-in' }
+}
+
+/**
+ * Convert an `ElectricalPricingSummary` into a canonical `@kruschdev/pascal-mep-kernel/bom` fragment (`pascal-bom/1.0`).
+ */
+export function toElectricalPascalBom(pricing: ElectricalPricingSummary): PascalBomFragment {
+  const lines = pricing.lineItems.map((item) => {
+    const resolved = resolveElectricalCostScope(item)
+    return createBomLine({
+      sourcePlugin: 'pascal-plugin-electrical',
+      trade: 'electrical',
+      category: item.category,
+      costScope: resolved.costScope,
+      ...(resolved.csiMasterFormat ? { csiMasterFormat: resolved.csiMasterFormat } : {}),
+      ...(resolved.dedupeKey ? { dedupeKey: resolved.dedupeKey } : {}),
+      sku: item.sku,
+      name: item.description,
+      cadSlug: item.cadSlug,
+      quantity: item.quantity,
+      unit: item.unit,
+      unitMaterialUsd: item.unitPriceUsd,
+      extendedMaterialUsd: item.extendedMaterialUsd,
+      laborHoursPerUnit: item.laborHoursPerUnit,
+      extendedLaborHours: item.extendedLaborHours,
+      laborRateUsd: pricing.laborRatePerHourUsd,
+      extendedLaborUsd: item.extendedLaborUsd,
+    })
+  })
+
+  return {
+    plugin: 'pascal-plugin-electrical',
+    pluginVersion: '0.3.0',
+    laborIncluded: true,
+    lines,
+  }
 }
