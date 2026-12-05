@@ -1,0 +1,131 @@
+import { describe, expect, test } from 'bun:test'
+import { auditSceneElectrical } from '../nec/audit'
+import { extractRoutingWalls, routeElectricalRun } from '../nec/routing'
+
+describe('MEP-HANG-01 Electrical Routing & Under-Slab Doorway Guard', () => {
+  const baseNodes: Record<string, { id: string; type: string; [k: string]: unknown }> = {
+    site1: { id: 'site1', type: 'site', polygon: { points: [[0, 0], [12, 0], [12, 12], [0, 12]] } },
+    lvl1: { id: 'lvl1', type: 'level', level: 0, height: 3.048, elevation: 0 },
+    wNorth: { id: 'wNorth', type: 'wall', parentId: 'lvl1', start: [2, 2], end: [10, 2], height: 2.743, thickness: 0.15 },
+    wEast: { id: 'wEast', type: 'wall', parentId: 'lvl1', start: [10, 2], end: [10, 10], height: 2.743, thickness: 0.15 },
+    wSouth: { id: 'wSouth', type: 'wall', parentId: 'lvl1', start: [10, 10], end: [2, 10], height: 2.743, thickness: 0.15 },
+    wWest: { id: 'wWest', type: 'wall', parentId: 'lvl1', start: [2, 10], end: [2, 2], height: 2.743, thickness: 0.15 },
+    frontDoor: {
+      id: 'frontDoor',
+      type: 'door',
+      name: 'Front Entry Door',
+      parentId: 'wNorth',
+      position: [4, 0, 0],
+      width: 0.914,
+      height: 2.134,
+    },
+  }
+
+  test('routes ceiling luminaire to wall switch inside overhead joist cavity (>= 2.743m), never in open mid-air', () => {
+    const walls = extractRoutingWalls(baseNodes, 'lvl1')
+    const res = routeElectricalRun([6, 2.703, 6], [10, 1.22, 7.5], [], {
+      nodes: baseNodes,
+      levelId: 'lvl1',
+      walls,
+      racewayType: 'nm-b',
+      cavities: {
+        hasAttic: true,
+        hasCrawlSpace: false,
+        crawlSpaceWet: false,
+        atticY: 2.863,
+        crawlSpaceY: -0.18,
+        sources: ['upper-floor-joists'],
+        levelHeight: 2.743,
+      },
+    })
+    expect(res.remainingClashes).toHaveLength(0)
+    // Every horizontal open-room segment (>0.30m) must stay inside the overhead joist cavity (>= 2.743m)
+    for (let i = 1; i < res.path.length; i++) {
+      const a = res.path[i - 1]!
+      const b = res.path[i]!
+      const horiz = Math.hypot(b[0] - a[0], b[2] - a[2])
+      const midY = (a[1] + b[1]) / 2
+      if (horiz > 0.35) {
+        expect(midY).toBeGreaterThanOrEqual(2.74)
+      }
+    }
+  })
+
+  test('feeds mid-room floor appliance via under-slab stub-up instead of a >1.2m ceiling drop pole', () => {
+    const walls = extractRoutingWalls(baseNodes, 'lvl1')
+    const res = routeElectricalRun([3.5, 1.98, 2], [6.5, 0.42, 6.5], [], {
+      nodes: baseNodes,
+      levelId: 'lvl1',
+      walls,
+      racewayType: 'nm-b',
+      cavities: {
+        hasAttic: true,
+        hasCrawlSpace: false,
+        crawlSpaceWet: false,
+        atticY: 2.863,
+        crawlSpaceY: -0.18,
+        sources: ['upper-floor-joists'],
+        levelHeight: 2.743,
+      },
+    })
+    expect(res.remainingClashes).toHaveLength(0)
+    // Must not drop >1.2m from ceiling height in open room space
+    for (let i = 1; i < res.path.length; i++) {
+      const a = res.path[i - 1]!
+      const b = res.path[i]!
+      const horiz = Math.hypot(b[0] - a[0], b[2] - a[2])
+      const isCeilingDrop =
+        horiz < 0.1 && Math.abs(b[1] - a[1]) > 1.2 && Math.min(a[1], b[1]) < 1.2 && Math.max(a[1], b[1]) >= 2.62
+      expect(isCeilingDrop).toBe(false)
+    }
+  })
+
+  test('does not flag under-slab conduit (y = -0.35m) beneath a doorway threshold as crossing the doorway', () => {
+    const sceneWithUnderSlab = {
+      ...baseNodes,
+      panel1: {
+        id: 'panel1',
+        type: 'electrical:panel',
+        name: 'MDP-1',
+        parentId: 'lvl1',
+        position: [3.5, 1.98, 2],
+        ratedAmps: 200,
+        voltage: '120/240V',
+        phase: 'single',
+        mainBreakerAmps: 200,
+        spaces: 40,
+      },
+      condUnderSlab: {
+        id: 'condUnderSlab',
+        type: 'electrical:conduit-run',
+        name: 'Under-Slab Kitchen Island Feed',
+        parentId: 'lvl1',
+        racewayType: 'pvc-80',
+        wireGauge: '12',
+        conductorCount: 3,
+        path: [
+          [3.5, 1.98, 2],
+          [3.5, -0.35, 2],
+          [7.5, -0.35, 2],
+          [7.5, -0.35, 6.5],
+          [7.5, 0.42, 6.5],
+        ],
+      },
+    }
+    const report = auditSceneElectrical(sceneWithUnderSlab as never)
+    const doorwayWarnings = report.findings.filter((f) => f.codeRef === 'NEC 300.4 / Doorway Clearance')
+    expect(doorwayWarnings).toHaveLength(0)
+
+    // Negative control: the same run at y = 0.5m (above slab, below door head) must still be flagged
+    const aboveSlab = structuredClone(sceneWithUnderSlab)
+    ;(aboveSlab.condUnderSlab as { path: number[][] }).path = [
+      [3.5, 1.98, 2],
+      [3.5, 0.5, 2],
+      [7.5, 0.5, 2],
+      [7.5, 0.5, 6.5],
+      [7.5, 0.42, 6.5],
+    ]
+    const aboveReport = auditSceneElectrical(aboveSlab as never)
+    expect(aboveReport.findings.filter((f) => f.codeRef === 'NEC 300.4 / Doorway Clearance')).toHaveLength(1)
+  })
+})

@@ -5358,31 +5358,38 @@ function routeElectricalRunCore(
           ) {
             bestAttic = unlockedAttic
           }
-          // If the wall-side drop still hits in-wall horizontal plumbing pipes, try offsetting the
-          // vertical wall riser 0.12m inward (still within the wall stud/furring zone) from ceiling to box.
+          // If either wall-side riser still hits in-wall horizontal plumbing pipes, try offsetting the
+          // wall-mounted riser(s) 0.12m inward (still within the wall stud/furring zone) from ceiling to box.
           if (bestAttic.clashes.length > 0 && envBounds) {
             const p = bestAttic.path
             if (p.length >= 4) {
+              const sp = p[0]!
               const ep = p[p.length - 1]!
               const atticYCur = p[1]![1]
-              const inX =
-                Math.abs(ep[0] - envBounds.maxX) < 0.2
-                  ? round3(ep[0] - 0.12)
-                  : Math.abs(ep[0] - envBounds.minX) < 0.2
-                    ? round3(ep[0] + 0.12)
-                    : ep[0]
-              const inZ =
-                Math.abs(ep[2] - envBounds.maxZ) < 0.2
-                  ? round3(ep[2] - 0.12)
-                  : Math.abs(ep[2] - envBounds.minZ) < 0.2
-                    ? round3(ep[2] + 0.12)
-                    : ep[2]
-              if (inX !== ep[0] || inZ !== ep[2]) {
+              const insetPt = (pt: Vec3): [number, number] => {
+                const ix =
+                  Math.abs(pt[0] - envBounds.maxX) < 0.2
+                    ? round3(pt[0] - 0.12)
+                    : Math.abs(pt[0] - envBounds.minX) < 0.2
+                      ? round3(pt[0] + 0.12)
+                      : pt[0]
+                const iz =
+                  Math.abs(pt[2] - envBounds.maxZ) < 0.2
+                    ? round3(pt[2] - 0.12)
+                    : Math.abs(pt[2] - envBounds.minZ) < 0.2
+                      ? round3(pt[2] + 0.12)
+                      : pt[2]
+                return [ix, iz]
+              }
+              const [sInX, sInZ] = insetPt(sp)
+              const [eInX, eInZ] = insetPt(ep)
+              if (sInX !== sp[0] || sInZ !== sp[2] || eInX !== ep[0] || eInZ !== ep[2]) {
                 const cand = simplifyOrthogonalPath([
-                  start,
-                  [start[0], atticYCur, start[2]],
-                  [inX, atticYCur, inZ],
-                  [inX, ep[1], inZ],
+                  sp,
+                  [sInX, sp[1], sInZ],
+                  [sInX, atticYCur, sInZ],
+                  [eInX, atticYCur, eInZ],
+                  [eInX, ep[1], eInZ],
                   ep,
                 ])
                 const ev = resolveDetours(cand, minY, maxCavityY, false)
@@ -5439,12 +5446,38 @@ function routeElectricalRunCore(
       for (const crawlY of crawlElevs) {
         const rawCrawl = buildCavityEuclideanPath(start, end, crawlY, walls, wallPlacement, bestHardViolations > 0)
         if (!rawCrawl) continue
-        const crawlDetour = resolveDetours(
+        let crawlDetour = resolveDetours(
           rawCrawl,
           crawlY - 0.45,
           Math.min(-0.04, crawlY + 0.12),
           isStartWallAnchor && isEndWallAnchor,
         )
+        // If a mid-room appliance (e.g. Air Handler sitting atop a return plenum) still clashes on its
+        // vertical floor stub-up, try stepping 0.42m laterally in X/Z beside the plenum before stubbing up.
+        if (crawlDetour.clashes.length > 0 && hasMidRoomFloorEndpoint && !isEndWallAnchor) {
+          for (const [dx, dz] of [[0.42, 0], [-0.42, 0], [0, 0.42], [0, -0.42]] as const) {
+            const sideX = round3(end[0] + dx)
+            const sideZ = round3(end[2] + dz)
+            const sideCand = simplifyOrthogonalPath([
+              start,
+              [start[0], crawlY, start[2]],
+              [sideX, crawlY, sideZ],
+              [sideX, end[1], sideZ],
+              end,
+            ])
+            const sideEv = resolveDetours(sideCand, crawlY - 0.45, Math.min(-0.04, crawlY + 0.12), false)
+            if (
+              sideEv.clashes.length + sideEv.openingHits <
+                crawlDetour.clashes.length + crawlDetour.openingHits ||
+              (sideEv.clashes.length + sideEv.openingHits ===
+                crawlDetour.clashes.length + crawlDetour.openingHits &&
+                sideEv.score < crawlDetour.score)
+            ) {
+              crawlDetour = sideEv
+              if (crawlDetour.clashes.length === 0 && crawlDetour.openingHits === 0) break
+            }
+          }
+        }
         const crawlEnvelopeSafe = !pathExceedsWallEnvelope(crawlDetour.path)
         const crawlHardViol = crawlDetour.clashes.length + crawlDetour.openingHits
         const resolvesClash = crawlEnvelopeSafe && crawlHardViol < bestHardViolations
