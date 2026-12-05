@@ -1,6 +1,50 @@
 import { describe, expect, test } from 'bun:test'
 import { auditSceneElectrical } from '../nec/audit'
-import { extractRoutingWalls, routeElectricalRun } from '../nec/routing'
+import { detectRunTradeClashes, extractRoutingWalls, extractTradeObstacles, routeElectricalRun } from '../nec/routing'
+
+describe('In-wall perpendicular crossing clearance (small supply vs drain vs parallel)', () => {
+  const mkScene = (system: string, nominalSize: string) => ({
+    lvl1: { id: 'lvl1', type: 'level', level: 0, height: 2.743, elevation: 0 },
+    pipe: {
+      id: 'pipe',
+      type: 'plumbing:pipe-run',
+      name: `${system} line`,
+      parentId: 'lvl1',
+      system,
+      nominalSize,
+      path: [
+        [0, 2.5, 5],
+        [6, 2.5, 5],
+      ],
+    },
+  })
+  // Vertical riser crossing the pipe, staggered 0.045m in wall depth (inside a 2x6 stud bay)
+  const riser: [number, number, number][] = [
+    [3, 1.2, 5.045],
+    [3, 2.9, 5.045],
+  ]
+
+  test('vertical cable riser may cross a 3/4" supply pipe with a 1/2" depth stagger', () => {
+    const obs = extractTradeObstacles(mkScene('cold-water', '3/4"') as never, 'lvl1')
+    expect(obs.some((o) => o.crossingClearanceM !== undefined)).toBe(true)
+    expect(detectRunTradeClashes(riser, obs, 0.05, 0.015)).toHaveLength(0)
+  })
+
+  test('the same riser still clashes with a 3" DWV drain (no reduced crossing clearance)', () => {
+    const obs = extractTradeObstacles(mkScene('dwv-drain', '3"') as never, 'lvl1')
+    expect(obs.every((o) => o.crossingClearanceM === undefined)).toBe(true)
+    expect(detectRunTradeClashes(riser, obs, 0.05, 0.015).length).toBeGreaterThan(0)
+  })
+
+  test('a parallel horizontal cable run alongside the supply pipe keeps full clearance', () => {
+    const obs = extractTradeObstacles(mkScene('cold-water', '3/4"') as never, 'lvl1')
+    const parallel: [number, number, number][] = [
+      [1, 2.5, 5.045],
+      [5, 2.5, 5.045],
+    ]
+    expect(detectRunTradeClashes(parallel, obs, 0.05, 0.015).length).toBeGreaterThan(0)
+  })
+})
 
 describe('MEP-HANG-01 Electrical Routing & Under-Slab Doorway Guard', () => {
   const baseNodes: Record<string, { id: string; type: string; [k: string]: unknown }> = {

@@ -104,6 +104,12 @@ export type TradeObstacle = {
   readonly box: Aabb3
   readonly requiredClearanceM: number
   readonly label: string
+  /**
+   * Reduced clearance (m) for a perpendicular crossing by a vertical in-wall cable riser
+   * (e.g. 1/2" for small pressurized supply pipes bored through the same stud wall).
+   * Parallel runs always use `requiredClearanceM`.
+   */
+  readonly crossingClearanceM?: number
 }
 
 export type AvoidedObstacleRecord = {
@@ -656,6 +662,8 @@ export type ElectricalRouteResult = {
 }
 
 const DEFAULT_CLEARANCE_M = 0.05 // ~2 inches
+/** 1/2" crossing clearance for a vertical in-wall cable riser crossing a small (<= 1") pressurized supply pipe. */
+const SMALL_SUPPLY_CROSSING_CLEARANCE_M = 0.0127
 const HVAC_EQUIPMENT_CLEARANCE_M = 0.15 // ~6 inches
 
 function expandAabb(box: Aabb3, margin: number): Aabb3 {
@@ -770,6 +778,11 @@ export function extractTradeObstacles(
           (t === 'liquid-line' ? 0.75 : 2)
         const halfM = Math.max(0.015, (diamIn * INCHES_TO_METERS) / 2)
         const label = `${t === 'liquid-line' ? 'water line' : `${diamIn}" plumbing pipe`} (${node.id})`
+        const pipeSystemText = `${String((node as Record<string, unknown>).system ?? '')} ${String(node.name ?? '')}`
+        const crossingClearanceM =
+          diamIn <= 1.0 && !/drain|vent|dwv|waste|sewer|gas|condensate/i.test(pipeSystemText)
+            ? SMALL_SUPPLY_CROSSING_CLEARANCE_M
+            : undefined
         for (let i = 0; i < path.length - 1; i++) {
           const p0 = path[i]
           const p1 = path[i + 1]
@@ -800,6 +813,7 @@ export function extractTradeObstacles(
                 box: segmentAabb(a, b, halfM, halfM),
                 requiredClearanceM: DEFAULT_CLEARANCE_M,
                 label,
+                ...(crossingClearanceM !== undefined ? { crossingClearanceM } : {}),
               })
             }
           } else {
@@ -812,6 +826,7 @@ export function extractTradeObstacles(
               box: segmentAabb(p0, p1, halfM, halfM),
               requiredClearanceM: DEFAULT_CLEARANCE_M,
               label,
+              ...(crossingClearanceM !== undefined ? { crossingClearanceM } : {}),
             })
           }
         }
@@ -1451,8 +1466,17 @@ export function detectRunTradeClashes(
   for (let i = 0; i < path.length - 1; i++) {
     const a = path[i]!
     const b = path[i + 1]!
+    const segHoriz = Math.hypot(b[0] - a[0], b[2] - a[2])
+    const isVerticalRiser = segHoriz < 0.02 && Math.abs(b[1] - a[1]) > 0.05
     for (const obs of obstacles) {
-      const margin = Math.max(obs.requiredClearanceM, extraClearanceM) + conduitRadiusM
+      const obsHeight = obs.box.max[1] - obs.box.min[1]
+      const obsSpan = Math.max(obs.box.max[0] - obs.box.min[0], obs.box.max[2] - obs.box.min[2])
+      const isPerpendicularCrossing =
+        obs.crossingClearanceM !== undefined && isVerticalRiser && obsHeight < 0.08 && obsSpan > 0.15
+      const margin =
+        (isPerpendicularCrossing
+          ? obs.crossingClearanceM!
+          : Math.max(obs.requiredClearanceM, extraClearanceM)) + conduitRadiusM
       if (!segmentIntersectsAabb(a, b, obs.box, 1e-6, margin)) continue
       const key = `${obs.nodeId}:${i}`
       if (seenKey.has(key)) continue
@@ -5348,7 +5372,7 @@ function routeElectricalRunCore(
         }
 
         if (bestAttic.clashes.length > 0 && (!isStartWallAnchor || !isEndWallAnchor)) {
-          const unlockedAttic = resolveDetours(bestAttic.path, minY, maxCavityY, false)
+          const unlockedAttic = resolveDetours(bestAttic.path, round3(wallCeilingH + 0.02), maxCavityY, false)
           if (
             unlockedAttic.clashes.length + unlockedAttic.openingHits <
               bestAttic.clashes.length + bestAttic.openingHits ||
@@ -5358,49 +5382,61 @@ function routeElectricalRunCore(
           ) {
             bestAttic = unlockedAttic
           }
-          // If either wall-side riser still hits in-wall horizontal plumbing pipes, try offsetting the
-          // wall-mounted riser(s) 0.12m inward (still within the wall stud/furring zone) from ceiling to box.
-          if (bestAttic.clashes.length > 0 && envBounds) {
+          // If either wall-side riser still hits in-wall horizontal plumbing pipes, stagger the riser(s)
+          // in wall depth toward the room side of their host wall, staying inside the stud bay.
+          if (bestAttic.clashes.length > 0 && walls) {
             const p = bestAttic.path
             if (p.length >= 4) {
               const sp = p[0]!
               const ep = p[p.length - 1]!
               const atticYCur = p[1]![1]
-              const insetPt = (pt: Vec3): [number, number] => {
-                const ix =
-                  Math.abs(pt[0] - envBounds.maxX) < 0.2
-                    ? round3(pt[0] - 0.12)
-                    : Math.abs(pt[0] - envBounds.minX) < 0.2
-                      ? round3(pt[0] + 0.12)
-                      : pt[0]
-                const iz =
-                  Math.abs(pt[2] - envBounds.maxZ) < 0.2
-                    ? round3(pt[2] - 0.12)
-                    : Math.abs(pt[2] - envBounds.minZ) < 0.2
-                      ? round3(pt[2] + 0.12)
-                      : pt[2]
-                return [ix, iz]
+              // Candidate riser locations for a wall-mounted endpoint: staggered in wall depth toward the room
+              // side, in the endpoint's own stud bay or shifted +/- 1-2 stud bays (16" o.c.) along the host wall
+              // (fed by a short bored horizontal jog at box height inside the same wall).
+              const STUD_BAY_M = 0.406
+              const riserOptions = (pt: Vec3, other: Vec3): Array<[number, number]> => {
+                const proj = projectPointToWalls(pt[0], pt[2], walls)
+                if (!proj || proj.dist > proj.wall.thickness / 2 + 0.2) return [[pt[0], pt[2]]]
+                const inset = Math.max(0, proj.wall.thickness / 2 - conduitRadiusM - 0.005)
+                const nx = -proj.dz
+                const nz = proj.dx
+                const otherSigned = (other[0] - proj.x) * nx + (other[2] - proj.z) * nz
+                const sign =
+                  Math.abs(proj.signedDist) > 0.005 ? Math.sign(proj.signedDist) : Math.sign(otherSigned) || 1
+                const opts: Array<[number, number]> = []
+                for (const k of [0, -1, 1, -2, 2]) {
+                  const t = proj.t + k * STUD_BAY_M
+                  if (k !== 0 && (t < 0.1 || t > proj.len - 0.1)) continue
+                  const bx = proj.x + proj.dx * k * STUD_BAY_M
+                  const bz = proj.z + proj.dz * k * STUD_BAY_M
+                  opts.push([round3(bx + nx * inset * sign), round3(bz + nz * inset * sign)])
+                }
+                return opts
               }
-              const [sInX, sInZ] = insetPt(sp)
-              const [eInX, eInZ] = insetPt(ep)
-              if (sInX !== sp[0] || sInZ !== sp[2] || eInX !== ep[0] || eInZ !== ep[2]) {
-                const cand = simplifyOrthogonalPath([
-                  sp,
-                  [sInX, sp[1], sInZ],
-                  [sInX, atticYCur, sInZ],
-                  [eInX, atticYCur, eInZ],
-                  [eInX, ep[1], eInZ],
-                  ep,
-                ])
-                const ev = resolveDetours(cand, minY, maxCavityY, false)
-                if (
-                  ev.clashes.length + ev.openingHits <
-                    bestAttic.clashes.length + bestAttic.openingHits ||
-                  (ev.clashes.length + ev.openingHits ===
-                    bestAttic.clashes.length + bestAttic.openingHits &&
-                    ev.score < bestAttic.score)
-                ) {
-                  bestAttic = ev
+              const sOpts = isStartWallAnchor ? riserOptions(sp, ep) : [[sp[0], sp[2]] as [number, number]]
+              const eOpts = isEndWallAnchor ? riserOptions(ep, sp) : [[ep[0], ep[2]] as [number, number]]
+              outerRiser: for (const [sInX, sInZ] of sOpts) {
+                for (const [eInX, eInZ] of eOpts) {
+                  if (sInX === sp[0] && sInZ === sp[2] && eInX === ep[0] && eInZ === ep[2]) continue
+                  const cand = simplifyOrthogonalPath([
+                    sp,
+                    [sInX, sp[1], sInZ],
+                    [sInX, atticYCur, sInZ],
+                    [eInX, atticYCur, eInZ],
+                    [eInX, ep[1], eInZ],
+                    ep,
+                  ])
+                  const ev = resolveDetours(cand, round3(wallCeilingH + 0.02), maxCavityY, false)
+                  if (
+                    ev.clashes.length + ev.openingHits <
+                      bestAttic.clashes.length + bestAttic.openingHits ||
+                    (ev.clashes.length + ev.openingHits ===
+                      bestAttic.clashes.length + bestAttic.openingHits &&
+                      ev.score < bestAttic.score)
+                  ) {
+                    bestAttic = ev
+                  }
+                  if (bestAttic.clashes.length === 0 && bestAttic.openingHits === 0) break outerRiser
                 }
               }
             }
@@ -5441,7 +5477,7 @@ function routeElectricalRunCore(
           ? (cavities.crawlSpaceY ?? -0.18)
           : -0.18
       const crawlElevs = hasMidRoomFloorEndpoint
-        ? [baseCrawlY, round3(baseCrawlY - 0.22), round3(baseCrawlY - 0.38)]
+        ? [baseCrawlY, round3(baseCrawlY - 0.22), round3(baseCrawlY - 0.38), round3(baseCrawlY - 0.57)]
         : [baseCrawlY]
       for (const crawlY of crawlElevs) {
         const rawCrawl = buildCavityEuclideanPath(start, end, crawlY, walls, wallPlacement, bestHardViolations > 0)
