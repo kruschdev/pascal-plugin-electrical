@@ -331,11 +331,23 @@ function resolveElectricalCostScope(item: ElectricalBomLineItem): {
 }
 
 /**
- * Convert an `ElectricalPricingSummary` into a canonical `@kruschdev/pascal-mep-kernel/bom` fragment (`pascal-bom/1.0`).
+ * Convert an `ElectricalPricingSummary` into a canonical `@kruschdev/pascal-mep-kernel/bom` fragment (`pascal-bom/1.x`).
+ * Normalizes baked-in `pricing.materialMarkupPct` back to pre-markup material costs to match all other Pascal plugins.
  */
 export function toElectricalPascalBom(pricing: ElectricalPricingSummary): PascalBomFragment {
+  const markupDiv =
+    typeof pricing.materialMarkupPct === 'number' && Number.isFinite(pricing.materialMarkupPct) && pricing.materialMarkupPct > 0
+      ? 1 + pricing.materialMarkupPct / 100
+      : 1
   const lines = pricing.lineItems.map((item) => {
     const resolved = resolveElectricalCostScope(item)
+    const preMarkupUnit = markupDiv > 1 ? Math.round((item.unitPriceUsd / markupDiv) * 100) / 100 : item.unitPriceUsd
+    const preMarkupExt =
+      markupDiv > 1
+        ? item.quantity > 0 && item.unitPriceUsd > 0
+          ? Math.round(item.quantity * preMarkupUnit * 100) / 100
+          : Math.round((item.extendedMaterialUsd / markupDiv) * 100) / 100
+        : item.extendedMaterialUsd
     return createBomLine({
       sourcePlugin: 'pascal-plugin-electrical',
       trade: 'electrical',
@@ -348,8 +360,8 @@ export function toElectricalPascalBom(pricing: ElectricalPricingSummary): Pascal
       cadSlug: item.cadSlug,
       quantity: item.quantity,
       unit: item.unit,
-      unitMaterialUsd: item.unitPriceUsd,
-      extendedMaterialUsd: item.extendedMaterialUsd,
+      unitMaterialUsd: preMarkupUnit,
+      extendedMaterialUsd: preMarkupExt,
       laborHoursPerUnit: item.laborHoursPerUnit,
       extendedLaborHours: item.extendedLaborHours,
       laborRateUsd: pricing.laborRatePerHourUsd,

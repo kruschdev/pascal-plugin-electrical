@@ -898,5 +898,6 @@ export function buildElectricalPascalBom(
   nodes: Readonly<Record<string, SceneNodeLike>>,
   pricingOptions: ElectricalPricingOptions = {},
 ): PascalBomFragment {
-  return toElectricalPascalBom(buildElectricalTakeoff(nodes, pricingOptions).pricing)
+  // Always emit pre-markup material costs into PascalBomFragment so mergePascalBoms() applies markup once.
+  return toElectricalPascalBom(buildElectricalTakeoff(nodes, { ...pricingOptions, materialMarkupPct: 0 }).pricing)
 }

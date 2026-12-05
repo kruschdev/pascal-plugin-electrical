@@ -44,5 +44,20 @@ describe('pascal-plugin-electrical BOM adapter regressions', () => {
     expect(frag.lines[0]?.provenance.dedupeKey).toBe('device:evse')
     expect(frag.lines[0]?.classification.csiMasterFormat).toBe('26 27 19')
     expect(frag.lines[1]?.provenance.dedupeKey).toBeUndefined()
+
+    // Normalizes baked-in materialMarkupPct back to pre-markup so mergePascalBoms never double-marks up
+    const markedUpFrag = toElectricalPascalBom({
+      ...summary,
+      materialMarkupPct: 20,
+      lineItems: [
+        {
+          ...summary.lineItems[0]!,
+          unitPriceUsd: 120,
+          extendedMaterialUsd: 120,
+        },
+      ],
+    })
+    expect(markedUpFrag.lines[0]?.cost.unitMaterialUsd).toBe(100)
+    expect(markedUpFrag.lines[0]?.cost.extendedMaterialUsd).toBe(100)
   })
 })
