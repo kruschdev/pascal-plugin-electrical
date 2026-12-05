@@ -3,7 +3,8 @@
  * Pure TypeScript — zero React, Three.js, or LLM dependencies.
  */
 
-import type { PascalBomFragment } from '@kruschdev/pascal-mep-kernel/bom'
+import { applyCallerInjectedPartsToFragment } from '@kruschdev/pascal-mep-kernel/bom'
+import type { CallerInjectedPart, PascalBomFragment } from '@kruschdev/pascal-mep-kernel/bom'
 import type { SceneNodeLike } from './load-calc'
 import {
   BOX_UNIT_PRICES_USD,
@@ -894,10 +895,18 @@ export function buildElectricalTakeoff(
   }
 }
 
+export interface PascalBomBuildOptions {
+  readonly injectedParts?: readonly CallerInjectedPart[]
+}
+
 export function buildElectricalPascalBom(
   nodes: Readonly<Record<string, SceneNodeLike>>,
   pricingOptions: ElectricalPricingOptions = {},
+  bomOptions: PascalBomBuildOptions = {},
 ): PascalBomFragment {
   // Always emit pre-markup material costs into PascalBomFragment so mergePascalBoms() applies markup once.
-  return toElectricalPascalBom(buildElectricalTakeoff(nodes, { ...pricingOptions, materialMarkupPct: 0 }).pricing)
+  const fragment = toElectricalPascalBom(buildElectricalTakeoff(nodes, { ...pricingOptions, materialMarkupPct: 0 }).pricing)
+  return Array.isArray(bomOptions.injectedParts) && bomOptions.injectedParts.length > 0
+    ? applyCallerInjectedPartsToFragment(fragment, bomOptions.injectedParts)
+    : fragment
 }
