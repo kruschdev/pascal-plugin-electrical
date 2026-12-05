@@ -4461,7 +4461,7 @@ function routeElectricalRunCore(
 
   const scorePath = (
     p: Vec3[],
-  ): { score: number; clashes: TradeClashFinding[]; openingHits: number } => {
+  ): { score: number; clashes: TradeClashFinding[]; openingHits: number; hangPenalty: number } => {
     const clashes = detectRunTradeClashes(p, obstacles, clearanceM, conduitRadiusM)
     const openingHits = countPathOpeningHits(p, openingPrisms)
     const len = polylineLengthM(p)
@@ -4494,15 +4494,22 @@ function routeElectricalRunCore(
         }
         const horiz = Math.hypot(b[0] - a[0], b[2] - a[2])
         const midY = (a[1] + b[1]) / 2
-        const proj = projectPointToWalls(midX, midZ, walls)
-        const dw = proj ? proj.dist : Number.POSITIVE_INFINITY
-        const isMidAirHoriz = horiz > 0.3 && midY > 0.12 && midY < wallCeilingH - 0.03 && dw > 0.28
+        const sampleFracs = horiz > 0.6 ? [0.25, 0.5, 0.75] : [0.5]
+        let maxDw = 0
+        for (const frac of sampleFracs) {
+          const sx = a[0] + (b[0] - a[0]) * frac
+          const sz = a[2] + (b[2] - a[2]) * frac
+          const proj = projectPointToWalls(sx, sz, walls)
+          const d = proj ? proj.dist : Number.POSITIVE_INFINITY
+          if (d > maxDw) maxDw = d
+        }
+        const isMidAirHoriz = horiz > 0.3 && midY > 0.12 && midY < wallCeilingH - 0.03 && maxDw > 0.28
         const isCeilingDropPole =
           horiz < 0.1 &&
           Math.abs(b[1] - a[1]) > 1.2 &&
           Math.min(a[1], b[1]) < 1.2 &&
           Math.max(a[1], b[1]) >= wallCeilingH - 0.12 &&
-          dw > 0.45
+          maxDw > 0.45
         if (isMidAirHoriz || isCeilingDropPole) {
           hangPenalty += 600
         }
@@ -4512,6 +4519,7 @@ function routeElectricalRunCore(
       score: clashes.length * 2000 + openingHits * 2500 + roofPenalty + envPenalty + hangPenalty + len + bendPenalty,
       clashes,
       openingHits,
+      hangPenalty,
     }
   }
 
@@ -5408,7 +5416,10 @@ function routeElectricalRunCore(
             if (p.length >= 4) {
               const sp = p[0]!
               const ep = p[p.length - 1]!
-              const atticYCur = p[1]![1]
+              const atticYCur = Math.min(
+                maxCavityY,
+                Math.max(round3(wallCeilingH + 0.02), ...p.map((pt) => pt[1])),
+              )
               // Candidate riser locations for a wall-mounted endpoint: staggered in wall depth toward the room
               // side, in the endpoint's own stud bay or shifted +/- 1-2 stud bays (16" o.c.) along the host wall
               // (fed by a short bored horizontal jog at box height inside the same wall).
@@ -5484,17 +5495,20 @@ function routeElectricalRunCore(
     }
 
     // 3b. Wall-Vertical -> Crawl Space / Sub-Floor Stub-Up -> Mid-Room Appliance/Receptacle (NEC 334.15(C) / MEP-HANG-01)
+    const wetCrawlBlocked = cavities.hasCrawlSpace && !crawlAllowedForCable
     const hasMidRoomFloorEndpoint =
       (!isEndWallAnchor && end[1] < 1.2) || (!isStartWallAnchor && start[1] < 1.2)
-    // Also allow under-slab rescue when the current best path still hangs in open indoor air (hangPenalty >= 600)
-    // and both endpoints are wall/floor-height boxes (e.g. island/peninsula GFCI chains or condenser feeds).
-    const needsUnderSlabRescue = bestScore >= 600 && start[1] < 2.2 && end[1] < 2.2
+    // Also allow under-slab rescue ONLY when the current best path actually has an indoor hang penalty
+    // and both endpoints are wall/floor-height boxes (never bypass NEC 334.12(B)(4) wet crawlspace block).
+    const bestHasIndoorHang = scorePath(bestPath).hangPenalty > 0
+    const needsUnderSlabRescue = bestHasIndoorHang && start[1] < 2.2 && end[1] < 2.2
     const endpointsNearFloorOrWall =
       (start[1] < 1.9 && end[1] < 1.9) || hasMidRoomFloorEndpoint || needsUnderSlabRescue
     const canTryFloorFeed =
-      (cavities.hasCrawlSpace && crawlAllowedForCable && endpointsNearFloorOrWall) ||
-      hasMidRoomFloorEndpoint ||
-      needsUnderSlabRescue
+      !wetCrawlBlocked &&
+      ((cavities.hasCrawlSpace && crawlAllowedForCable && endpointsNearFloorOrWall) ||
+        hasMidRoomFloorEndpoint ||
+        needsUnderSlabRescue)
     if (canTryFloorFeed) {
       const baseCrawlY =
         cavities.hasCrawlSpace && crawlAllowedForCable
@@ -5513,17 +5527,20 @@ function routeElectricalRunCore(
           Math.min(-0.04, crawlY + 0.12),
           isStartWallAnchor && isEndWallAnchor,
         )
-        // If a mid-room appliance (e.g. Air Handler sitting atop a return plenum) still clashes on its
-        // vertical floor stub-up, try stepping 0.42m laterally in X/Z beside the plenum before stubbing up.
-        if (crawlDetour.clashes.length > 0 && hasMidRoomFloorEndpoint && !isEndWallAnchor) {
-          for (const [dx, dz] of [[0.42, 0], [-0.42, 0], [0, 0.42], [0, -0.42]] as const) {
-            const sideX = round3(end[0] + dx)
-            const sideZ = round3(end[2] + dz)
+        // If a mid-room floor appliance (e.g. Air Handler sitting atop a return plenum) still clashes on its
+        // vertical floor stub-up, try stepping 0.42m laterally in X/Z beside the plenum (two sequential passes for end then start).
+        if (crawlDetour.clashes.length > 0 && hasMidRoomFloorEndpoint) {
+          let bestSX = start[0]
+          let bestSZ = start[2]
+          let bestEX = end[0]
+          let bestEZ = end[2]
+          const trySideStep = (sX: number, sZ: number, eX: number, eZ: number): boolean => {
             const sideCand = simplifyOrthogonalPath([
               start,
-              [start[0], crawlY, start[2]],
-              [sideX, crawlY, sideZ],
-              [sideX, end[1], sideZ],
+              [sX, start[1], sZ],
+              [sX, crawlY, sZ],
+              [eX, crawlY, eZ],
+              [eX, end[1], eZ],
               end,
             ])
             const sideEv = resolveDetours(sideCand, crawlY - 0.45, Math.min(-0.04, crawlY + 0.12), false)
@@ -5535,6 +5552,23 @@ function routeElectricalRunCore(
                 sideEv.score < crawlDetour.score)
             ) {
               crawlDetour = sideEv
+              bestSX = sX
+              bestSZ = sZ
+              bestEX = eX
+              bestEZ = eZ
+              return true
+            }
+            return false
+          }
+          if (!isEndWallAnchor && end[1] < 1.2) {
+            for (const [dx, dz] of [[0.42, 0], [-0.42, 0], [0, 0.42], [0, -0.42]] as const) {
+              trySideStep(bestSX, bestSZ, round3(end[0] + dx), round3(end[2] + dz))
+              if (crawlDetour.clashes.length === 0 && crawlDetour.openingHits === 0) break
+            }
+          }
+          if (crawlDetour.clashes.length > 0 && !isStartWallAnchor && start[1] < 1.2) {
+            for (const [dx, dz] of [[0.42, 0], [-0.42, 0], [0, 0.42], [0, -0.42]] as const) {
+              trySideStep(round3(start[0] + dx), round3(start[2] + dz), bestEX, bestEZ)
               if (crawlDetour.clashes.length === 0 && crawlDetour.openingHits === 0) break
             }
           }

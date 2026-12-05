@@ -171,6 +171,47 @@ describe('MEP-HANG-01 Electrical Routing & Under-Slab Doorway Guard', () => {
     ]
     const aboveReport = auditSceneElectrical(aboveSlab as never)
     expect(aboveReport.findings.filter((f) => f.codeRef === 'NEC 300.4 / Doorway Clearance')).toHaveLength(1)
+
+    // Tall-door header check (y = 2.05m < 2.134 - 0.05 = 2.084m) must also be flagged (no >= 2.0m blind spot)
+    const highCut = structuredClone(sceneWithUnderSlab)
+    ;(highCut.condUnderSlab as { path: number[][] }).path = [
+      [3.5, 2.05, 2],
+      [7.5, 2.05, 2],
+    ]
+    expect(
+      auditSceneElectrical(highCut as never).findings.filter((f) => f.codeRef === 'NEC 300.4 / Doorway Clearance'),
+    ).toHaveLength(1)
+
+    // Diagonal segment whose AABB overlaps frontDoor at (6, 2) but passes >3m away must NOT false-positive
+    const diagMiss = structuredClone(sceneWithUnderSlab)
+    ;(diagMiss.condUnderSlab as { path: number[][] }).path = [
+      [2.5, 0.5, 1.5],
+      [9.5, 0.5, 9.5],
+    ]
+    expect(
+      auditSceneElectrical(diagMiss as never).findings.filter((f) => f.codeRef === 'NEC 300.4 / Doorway Clearance'),
+    ).toHaveLength(0)
+  })
+
+  test('wet crawlspace blocks NM-B under-floor routing per NEC 334.12(B)(4)', () => {
+    const walls = extractRoutingWalls(baseNodes, 'lvl1')
+    const res = routeElectricalRun([3.5, 1.98, 2], [6.5, 0.42, 6.5], [], {
+      nodes: baseNodes,
+      levelId: 'lvl1',
+      walls,
+      racewayType: 'nm-b',
+      cavities: {
+        hasAttic: true,
+        hasCrawlSpace: true,
+        crawlSpaceWet: true,
+        atticY: 2.863,
+        crawlSpaceY: -0.18,
+        sources: ['upper-floor-joists', 'crawl-space'],
+        levelHeight: 2.743,
+      },
+    })
+    // NM-B must NEVER enter the wet crawl space (y < 0)
+    expect(res.path.every((pt) => pt[1] >= 0)).toBe(true)
   })
 
   test('raised-heel explicit roof segment routes above ceiling (wallH + 0.02m) and beneath eave without dipping below ceiling', () => {
