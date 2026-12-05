@@ -2853,6 +2853,25 @@ function buildCavityEuclideanPath(
       return wrapPier(directAttic)
     }
 
+    // Raised-heel explicit roof segment (e.g. eaveY = wallH + 0.15m): try a flat attic plane
+    // strictly above the ceiling drywall (wallH + 0.02m) and strictly beneath the raised-heel eave
+    // before falling back to a sub-ceiling eave tuck (prevents MEP-HANG-01 on 1F gable/shed roofs).
+    if (roofEnv.explicitSegs && roofEnv.explicitSegs.length > 0) {
+      const minExplicitEaveY = Math.min(...roofEnv.explicitSegs.map((seg) => seg.eaveY))
+      const raisedHeelY = round3(Math.min(cavityY, minExplicitEaveY - roofMarginM - 0.005))
+      if (raisedHeelY >= roofEnv.wallH + 0.02 && raisedHeelY < cavityY - 1e-3) {
+        const raisedHeelAttic = simplifyOrthogonalPath([
+          startPt,
+          [round3(startPt[0]), raisedHeelY, round3(startPt[2])],
+          [round3(endPt[0]), raisedHeelY, round3(endPt[2])],
+          endPt,
+        ])
+        if (isPathUnderRoof(raisedHeelAttic)) {
+          return wrapPier(raisedHeelAttic)
+        }
+      }
+    }
+
     const eaveSafeY = round3(Math.max(0.2, roofEnv.wallH - 0.08))
     const slope = roofEnv.pitchRiseOver12 / 12
     const maxDistFromRidge =
@@ -5467,18 +5486,24 @@ function routeElectricalRunCore(
     // 3b. Wall-Vertical -> Crawl Space / Sub-Floor Stub-Up -> Mid-Room Appliance/Receptacle (NEC 334.15(C) / MEP-HANG-01)
     const hasMidRoomFloorEndpoint =
       (!isEndWallAnchor && end[1] < 1.2) || (!isStartWallAnchor && start[1] < 1.2)
-    const endpointsNearFloorOrWall = (start[1] < 1.9 && end[1] < 1.9) || hasMidRoomFloorEndpoint
+    // Also allow under-slab rescue when the current best path still hangs in open indoor air (hangPenalty >= 600)
+    // and both endpoints are wall/floor-height boxes (e.g. island/peninsula GFCI chains or condenser feeds).
+    const needsUnderSlabRescue = bestScore >= 600 && start[1] < 2.2 && end[1] < 2.2
+    const endpointsNearFloorOrWall =
+      (start[1] < 1.9 && end[1] < 1.9) || hasMidRoomFloorEndpoint || needsUnderSlabRescue
     const canTryFloorFeed =
       (cavities.hasCrawlSpace && crawlAllowedForCable && endpointsNearFloorOrWall) ||
-      hasMidRoomFloorEndpoint
+      hasMidRoomFloorEndpoint ||
+      needsUnderSlabRescue
     if (canTryFloorFeed) {
       const baseCrawlY =
         cavities.hasCrawlSpace && crawlAllowedForCable
           ? (cavities.crawlSpaceY ?? -0.18)
           : -0.18
-      const crawlElevs = hasMidRoomFloorEndpoint
-        ? [baseCrawlY, round3(baseCrawlY - 0.22), round3(baseCrawlY - 0.38), round3(baseCrawlY - 0.57)]
-        : [baseCrawlY]
+      const crawlElevs =
+        hasMidRoomFloorEndpoint || needsUnderSlabRescue
+          ? [baseCrawlY, round3(baseCrawlY - 0.22), round3(baseCrawlY - 0.38), round3(baseCrawlY - 0.57)]
+          : [baseCrawlY]
       for (const crawlY of crawlElevs) {
         const rawCrawl = buildCavityEuclideanPath(start, end, crawlY, walls, wallPlacement, bestHardViolations > 0)
         if (!rawCrawl) continue

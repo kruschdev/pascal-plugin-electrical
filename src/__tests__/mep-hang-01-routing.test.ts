@@ -172,4 +172,49 @@ describe('MEP-HANG-01 Electrical Routing & Under-Slab Doorway Guard', () => {
     const aboveReport = auditSceneElectrical(aboveSlab as never)
     expect(aboveReport.findings.filter((f) => f.codeRef === 'NEC 300.4 / Doorway Clearance')).toHaveLength(1)
   })
+
+  test('raised-heel explicit roof segment routes above ceiling (wallH + 0.02m) and beneath eave without dipping below ceiling', () => {
+    const walls = extractRoutingWalls(baseNodes, 'lvl1')
+    // Switch on the north eave wall (z = 2) -> ceiling light at center (6, 2.703, 6)
+    const res = routeElectricalRun([6, 1.22, 2], [6, 2.703, 6], [], {
+      nodes: baseNodes,
+      levelId: 'lvl1',
+      walls,
+      racewayType: 'nm-b',
+      cavities: {
+        hasAttic: true,
+        hasCrawlSpace: false,
+        crawlSpaceWet: false,
+        atticY: 2.863,
+        crawlSpaceY: -0.18,
+        sources: ['roof'],
+        levelHeight: 2.743,
+        explicitRoofSegs: [
+          {
+            cx: 6,
+            cz: 6,
+            cosR: 1,
+            sinR: 0,
+            halfW: 4.0,
+            halfD: 4.0,
+            overhangM: 0,
+            eaveY: 2.893,
+            slopeTan: 0.404,
+            roofType: 'gable',
+          },
+        ],
+      },
+    })
+    expect(res.remainingClashes).toHaveLength(0)
+    const maxY = Math.max(...res.path.map((p) => p[1]))
+    expect(maxY).toBeGreaterThanOrEqual(2.76)
+    expect(maxY).toBeLessThanOrEqual(2.893 - 0.08)
+    for (let i = 1; i < res.path.length; i++) {
+      const a = res.path[i - 1]!
+      const b = res.path[i]!
+      if (Math.hypot(b[0] - a[0], b[2] - a[2]) > 0.35) {
+        expect((a[1] + b[1]) / 2).toBeGreaterThanOrEqual(2.743)
+      }
+    }
+  })
 })
