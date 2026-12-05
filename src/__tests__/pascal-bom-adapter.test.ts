@@ -60,4 +60,39 @@ describe('pascal-plugin-electrical BOM adapter regressions', () => {
     expect(markedUpFrag.lines[0]?.cost.unitMaterialUsd).toBe(100)
     expect(markedUpFrag.lines[0]?.cost.extendedMaterialUsd).toBe(100)
   })
+
+  test('buildElectricalPascalBom resolves record-key nodeIds, guards __proto__/toString keys, and splits caller-injected subset nodeIds', async () => {
+    const { buildElectricalPascalBom } = await import('../nec/panel-schedule')
+    const nodes = {
+      'dev-proto': {
+        type: 'electrical:device',
+        deviceKind: 'duplex-receptacle',
+        boxType: '__proto__',
+        position: [0, 1, 0],
+      },
+      'dev-tostring': {
+        type: 'electrical:device',
+        deviceKind: 'duplex-receptacle',
+        boxType: 'toString',
+        position: [2, 1, 0],
+      },
+    } as any
+    const frag = buildElectricalPascalBom(
+      nodes,
+      {},
+      {
+        injectedParts: [
+          {
+            partId: 'est-dev-proto',
+            match: { nodeIds: ['dev-proto'], category: 'wiring-devices' },
+            product: { sku: 'LEV-GFNT2', name: 'Leviton Spec-Grade Receptacle', unitMaterialUsd: 24 },
+          },
+        ],
+      },
+    )
+    const bound = frag.lines.find((l) => l.partRef?.externalPartId === 'est-dev-proto')
+    expect(bound).toBeDefined()
+    expect(bound?.provenance.nodeIds).toEqual(['dev-proto'])
+    expect(bound?.cost.quantity).toBe(1)
+  })
 })

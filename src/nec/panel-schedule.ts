@@ -560,18 +560,37 @@ export function buildElectricalTakeoff(
   nodes: Readonly<Record<string, SceneNodeLike>>,
   pricingOptions: ElectricalPricingOptions = {},
 ): ElectricalTakeoff {
-  const all = Object.values(nodes)
+  const all = Object.entries(nodes).map(([k, n]) =>
+    typeof n.id === 'string' && n.id.trim().length > 0 ? n : { ...n, id: k },
+  )
   const panels = all.filter((n) => n.type === 'electrical:panel')
   const devices = all.filter((n) => n.type === 'electrical:device')
   const runs = all.filter((n) => n.type === 'electrical:conduit-run')
   const transformers = all.filter((n) => n.type === 'electrical:transformer')
 
-  const wireFeetByGauge: Record<string, number> = {}
-  const conduitFeet: Record<string, number> = {}
-  const conduitRunCountByKey: Record<string, number> = {}
-  const boxesByType: Record<string, number> = {}
-  const devicesByKind: Record<string, { count: number; occupancy: string }> = {}
-  const breakersBySpec: Record<string, number> = {}
+  const wireFeetByGauge: Record<string, number> = Object.create(null)
+  const wireNodeIdsByKey: Record<string, string[]> = Object.create(null)
+  const conduitFeet: Record<string, number> = Object.create(null)
+  const conduitRunCountByKey: Record<string, number> = Object.create(null)
+  const conduitNodeIdsByKey: Record<string, string[]> = Object.create(null)
+  const boxesByType: Record<string, number> = Object.create(null)
+  const boxNodeIdsByType: Record<string, string[]> = Object.create(null)
+  const devicesByKind: Record<string, { count: number; occupancy: string }> = Object.create(null)
+  const deviceNodeIdsByKind: Record<string, string[]> = Object.create(null)
+  const breakersBySpec: Record<string, number> = Object.create(null)
+  const breakerNodeIdsBySpec: Record<string, string[]> = Object.create(null)
+
+  const pushNodeId = (bucket: Record<string, string[]>, key: string, rawId: unknown) => {
+    if (typeof rawId !== 'string') return
+    const trimmed = rawId.trim()
+    if (trimmed.length === 0) return
+    const list = bucket[key]
+    if (!list) {
+      bucket[key] = [trimmed]
+    } else if (!list.includes(trimmed)) {
+      list.push(trimmed)
+    }
+  }
 
   for (const run of runs) {
     const path = Array.isArray(run.path) ? (run.path as Vec3[]) : []
@@ -596,11 +615,13 @@ export function buildElectricalTakeoff(
       ? `${raceway.toUpperCase()} ${matTag} ${formattedGauge}`
       : `${matTag === 'AL' ? 'XHHW AL' : 'THHN CU'} ${formattedGauge}`
     wireFeetByGauge[wireKey] = (wireFeetByGauge[wireKey] ?? 0) + (isCable ? lenFt : lenFt * conductors)
+    pushNodeId(wireNodeIdsByKey, wireKey, run.id)
 
     if (!isCable) {
       const cKey = `${tradeSize} ${raceway.toUpperCase()}`
       conduitFeet[cKey] = (conduitFeet[cKey] ?? 0) + lenFt
       conduitRunCountByKey[cKey] = (conduitRunCountByKey[cKey] ?? 0) + 1
+      pushNodeId(conduitNodeIdsByKey, cKey, run.id)
     }
   }
 
@@ -608,18 +629,20 @@ export function buildElectricalTakeoff(
   const panelById = new Map<string, SceneNodeLike>(panels.map((p) => [p.id, p]))
   const circuitBreakerMap = new Map<
     string,
-    { poles: 1 | 2 | 3; amps: number; afci: boolean; gfci: boolean }
+    { poles: 1 | 2 | 3; amps: number; afci: boolean; gfci: boolean; nodeIds: string[] }
   >()
   for (const dev of devices) {
     const dKind = typeof dev.deviceKind === 'string' ? dev.deviceKind : 'duplex'
     if (usesSeparateRoughInBox(dKind)) {
       const bType = typeof dev.boxType === 'string' ? dev.boxType : 'single-gang-standard'
       boxesByType[bType] = (boxesByType[bType] ?? 0) + 1
+      pushNodeId(boxNodeIdsByType, bType, dev.id)
     }
     const occ = dev.occupancy === 'commercial' ? 'commercial' : 'residential'
     const dKey = `${dKind}:${occ}`
     const prev = devicesByKind[dKey]
     devicesByKind[dKey] = { count: (prev?.count ?? 0) + 1, occupancy: occ }
+    pushNodeId(deviceNodeIdsByKind, dKey, dev.id)
 
     const explicitPanelId =
       typeof dev.panelId === 'string' && dev.panelId.length > 0 ? dev.panelId : null
@@ -641,13 +664,22 @@ export function buildElectricalTakeoff(
         dev.deviceKind === 'weatherproof-gfci'
       const cur = circuitBreakerMap.get(bKey)
       if (!cur) {
-        circuitBreakerMap.set(bKey, { poles: devPoles, amps: devAmps, afci: devAfci, gfci: devGfci })
+        circuitBreakerMap.set(bKey, {
+          poles: devPoles,
+          amps: devAmps,
+          afci: devAfci,
+          gfci: devGfci,
+          nodeIds: typeof dev.id === 'string' && dev.id.length > 0 ? [dev.id] : [],
+        })
       } else {
         const nextPoles = Math.max(cur.poles, devPoles)
         cur.poles = nextPoles === 3 ? 3 : nextPoles === 2 ? 2 : 1
         cur.amps = Math.max(cur.amps, devAmps)
         cur.afci = cur.afci || devAfci
         cur.gfci = cur.gfci || devGfci
+        if (typeof dev.id === 'string' && dev.id.length > 0 && !cur.nodeIds.includes(dev.id)) {
+          cur.nodeIds.push(dev.id)
+        }
       }
     }
   }
@@ -655,6 +687,9 @@ export function buildElectricalTakeoff(
     const prot = [b.afci ? 'AFCI' : '', b.gfci ? 'GFCI' : ''].filter(Boolean).join('/')
     const spec = `${b.poles}P-${b.amps}A${prot ? ` ${prot}` : ''}`
     breakersBySpec[spec] = (breakersBySpec[spec] ?? 0) + 1
+    for (const id of b.nodeIds) {
+      pushNodeId(breakerNodeIdsBySpec, spec, id)
+    }
   }
 
   const wireByGauge: ElectricalTakeoff['wireByGauge'] = {}
@@ -704,6 +739,7 @@ export function buildElectricalTakeoff(
     defaultUnitUsd: number,
     laborHoursPerUnit: number,
     cadSlug?: string,
+    rawNodeIds?: readonly string[],
   ) => {
     if (quantity <= 0) return
     const rawUnit = overrides[sku] ?? defaultUnitUsd
@@ -711,6 +747,10 @@ export function buildElectricalTakeoff(
     const extendedMaterialUsd = round2(unitPriceUsd * quantity)
     const extendedLaborHours = round2(laborHoursPerUnit * quantity)
     const extendedLaborUsd = round2(extendedLaborHours * laborRate)
+    const dedupedNodeIds =
+      rawNodeIds && rawNodeIds.length > 0
+        ? Array.from(new Set(rawNodeIds.filter((id) => typeof id === 'string' && id.length > 0)))
+        : undefined
     lineItems.push({
       category,
       sku,
@@ -723,6 +763,7 @@ export function buildElectricalTakeoff(
       laborHoursPerUnit,
       extendedLaborHours,
       extendedLaborUsd,
+      ...(dedupedNodeIds && dedupedNodeIds.length > 0 ? { nodeIds: dedupedNodeIds } : {}),
     })
   }
 
@@ -741,6 +782,7 @@ export function buildElectricalTakeoff(
       est.usd,
       est.hrs,
       est.cadSlug,
+      typeof p.id === 'string' && p.id.length > 0 ? [p.id] : undefined,
     )
   }
 
@@ -756,6 +798,7 @@ export function buildElectricalTakeoff(
       est.usd,
       est.hrs,
       'transformer-75kva-480v',
+      typeof tx.id === 'string' && tx.id.length > 0 ? [tx.id] : undefined,
     )
   }
 
@@ -770,12 +813,23 @@ export function buildElectricalTakeoff(
       est.usd,
       est.hrs,
       'breaker-1p-2p-3p-set',
+      breakerNodeIdsBySpec[spec],
     )
   }
 
   for (const [bType, count] of Object.entries(boxesByType)) {
     const spec = BOX_UNIT_PRICES_USD[bType] ?? BOX_UNIT_PRICES_USD['single-gang-standard']!
-    addLine('outlet-boxes', `BOX-${bType}`, spec.label, count, 'ea', spec.usd, spec.hrs, spec.cadSlug)
+    addLine(
+      'outlet-boxes',
+      `BOX-${bType}`,
+      spec.label,
+      count,
+      'ea',
+      spec.usd,
+      spec.hrs,
+      spec.cadSlug,
+      boxNodeIdsByType[bType],
+    )
   }
 
   for (const [dKey, info] of Object.entries(devicesByKind)) {
@@ -803,6 +857,7 @@ export function buildElectricalTakeoff(
       unitUsd,
       spec.hrs,
       cadSlug,
+      deviceNodeIdsByKind[dKey],
     )
   }
 
@@ -824,6 +879,7 @@ export function buildElectricalTakeoff(
       stickUsd,
       hrsPerStick,
       'fitting-emt-connector-coupling',
+      conduitNodeIdsByKey[cKey],
     )
 
     // Matching connectors (2/run), couplings (1/stick), and 1-hole straps (1 per 8 ft)
@@ -838,6 +894,7 @@ export function buildElectricalTakeoff(
       cType === 'RMC' ? 3.85 : 1.45,
       0.06,
       'fitting-emt-connector-coupling',
+      conduitNodeIdsByKey[cKey],
     )
   }
 
@@ -852,6 +909,8 @@ export function buildElectricalTakeoff(
       'ft',
       est.usd,
       est.hrsPerFt,
+      undefined,
+      wireNodeIdsByKey[wKey],
     )
   }
 

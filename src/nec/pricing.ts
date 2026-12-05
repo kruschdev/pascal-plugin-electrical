@@ -33,6 +33,7 @@ export type ElectricalBomLineItem = {
   laborHoursPerUnit: number
   extendedLaborHours: number
   extendedLaborUsd: number
+  nodeIds?: string[]
 }
 
 export type ElectricalPricingOptions = {
@@ -366,6 +367,7 @@ export function toElectricalPascalBom(pricing: ElectricalPricingSummary): Pascal
       extendedLaborHours: item.extendedLaborHours,
       laborRateUsd: pricing.laborRatePerHourUsd,
       extendedLaborUsd: item.extendedLaborUsd,
+      ...(item.nodeIds && item.nodeIds.length > 0 ? { nodeIds: item.nodeIds } : {}),
     })
   })
 
