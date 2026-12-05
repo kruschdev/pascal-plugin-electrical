@@ -4431,8 +4431,42 @@ function routeElectricalRunCore(
     // Strongly prefer staying inside the enclosed wall footprint (800 >> any path length or bend delta),
     // while NEVER preferring a Priority #1 Structural / Opening / Plumbing clash (2000-2500) over a clash-free detour!
     const envPenalty = pathExceedsWallEnvelope(p) ? 800 : 0
+    // MEP-HANG-01: Strongly penalize open-room mid-air horizontal wires (< wallCeilingH) and
+    // vertical ceiling-to-floor drop poles (> 1.2m) in open indoor space so the router naturally
+    // picks overhead joist/attic cavities for ceiling fixtures and bottom-fed stub-ups for mid-room appliances.
+    let hangPenalty = 0
+    if (routingStrategy !== 'wall-only' && walls && wallCeilingH >= 2.1 && envBounds) {
+      for (let i = 1; i < p.length; i++) {
+        const a = p[i - 1]!
+        const b = p[i]!
+        const midX = (a[0] + b[0]) / 2
+        const midZ = (a[2] + b[2]) / 2
+        if (
+          midX < envBounds.minX - 0.15 ||
+          midX > envBounds.maxX + 0.15 ||
+          midZ < envBounds.minZ - 0.15 ||
+          midZ > envBounds.maxZ + 0.15
+        ) {
+          continue
+        }
+        const horiz = Math.hypot(b[0] - a[0], b[2] - a[2])
+        const midY = (a[1] + b[1]) / 2
+        const proj = projectPointToWalls(midX, midZ, walls)
+        const dw = proj ? proj.dist : Number.POSITIVE_INFINITY
+        const isMidAirHoriz = horiz > 0.3 && midY > 0.12 && midY < wallCeilingH - 0.03 && dw > 0.28
+        const isCeilingDropPole =
+          horiz < 0.1 &&
+          Math.abs(b[1] - a[1]) > 1.2 &&
+          Math.min(a[1], b[1]) < 1.2 &&
+          Math.max(a[1], b[1]) >= wallCeilingH - 0.12 &&
+          dw > 0.45
+        if (isMidAirHoriz || isCeilingDropPole) {
+          hangPenalty += 600
+        }
+      }
+    }
     return {
-      score: clashes.length * 2000 + openingHits * 2500 + roofPenalty + envPenalty + len + bendPenalty,
+      score: clashes.length * 2000 + openingHits * 2500 + roofPenalty + envPenalty + hangPenalty + len + bendPenalty,
       clashes,
       openingHits,
     }
@@ -4625,7 +4659,29 @@ function routeElectricalRunCore(
     },
     'placement',
   ).legal
-  evalElevationList(ceilingElevations, false)
+  // When either endpoint sits in open room space (e.g., ceiling luminaire, smoke alarm, or mid-room fixture)
+  // and an overhead joist/attic cavity exists, route horizontally INSIDE the overhead cavity first so wires
+  // never drop down below ceiling drywall (`wallCeilingH`) into open room air (MEP-HANG-01).
+  if (
+    walls &&
+    cavities?.hasAttic &&
+    routingStrategy !== 'wall-only' &&
+    (!isStartWallAnchor || !isEndWallAnchor) &&
+    (!hasTrueRoofAttic || !roofEnv || maxCavityY > roofEnv.wallH + 0.02)
+  ) {
+    const atticY = Math.min(resolvedAtticY, maxCavityY)
+    const openRoomAtticElevs: number[] = [atticY]
+    if (!hasTrueRoofAttic && atticY + 0.08 <= maxCavityY) {
+      openRoomAtticElevs.push(round3(atticY + 0.08))
+    }
+    if (!hasTrueRoofAttic && atticY + 0.12 <= maxCavityY) {
+      openRoomAtticElevs.push(round3(atticY + 0.12))
+    }
+    evalElevationList(openRoomAtticElevs, true)
+  }
+  if (bestScore >= 1000) {
+    evalElevationList(ceilingElevations, false)
+  }
   // If same-wall horizontal shortcut collided with a plumbing/HVAC riser or opening, retry over chase elevation
   if (bestScore >= 1000 && walls) {
     evalElevationList(ceilingElevations, true)
@@ -5291,6 +5347,58 @@ function routeElectricalRunCore(
           }
         }
 
+        if (bestAttic.clashes.length > 0 && (!isStartWallAnchor || !isEndWallAnchor)) {
+          const unlockedAttic = resolveDetours(bestAttic.path, minY, maxCavityY, false)
+          if (
+            unlockedAttic.clashes.length + unlockedAttic.openingHits <
+              bestAttic.clashes.length + bestAttic.openingHits ||
+            (unlockedAttic.clashes.length + unlockedAttic.openingHits ===
+              bestAttic.clashes.length + bestAttic.openingHits &&
+              unlockedAttic.score < bestAttic.score)
+          ) {
+            bestAttic = unlockedAttic
+          }
+          // If the wall-side drop still hits in-wall horizontal plumbing pipes, try offsetting the
+          // vertical wall riser 0.12m inward (still within the wall stud/furring zone) from ceiling to box.
+          if (bestAttic.clashes.length > 0 && envBounds) {
+            const p = bestAttic.path
+            if (p.length >= 4) {
+              const ep = p[p.length - 1]!
+              const atticYCur = p[1]![1]
+              const inX =
+                Math.abs(ep[0] - envBounds.maxX) < 0.2
+                  ? round3(ep[0] - 0.12)
+                  : Math.abs(ep[0] - envBounds.minX) < 0.2
+                    ? round3(ep[0] + 0.12)
+                    : ep[0]
+              const inZ =
+                Math.abs(ep[2] - envBounds.maxZ) < 0.2
+                  ? round3(ep[2] - 0.12)
+                  : Math.abs(ep[2] - envBounds.minZ) < 0.2
+                    ? round3(ep[2] + 0.12)
+                    : ep[2]
+              if (inX !== ep[0] || inZ !== ep[2]) {
+                const cand = simplifyOrthogonalPath([
+                  start,
+                  [start[0], atticYCur, start[2]],
+                  [inX, atticYCur, inZ],
+                  [inX, ep[1], inZ],
+                  ep,
+                ])
+                const ev = resolveDetours(cand, minY, maxCavityY, false)
+                if (
+                  ev.clashes.length + ev.openingHits <
+                    bestAttic.clashes.length + bestAttic.openingHits ||
+                  (ev.clashes.length + ev.openingHits ===
+                    bestAttic.clashes.length + bestAttic.openingHits &&
+                    ev.score < bestAttic.score)
+                ) {
+                  bestAttic = ev
+                }
+              }
+            }
+          }
+        }
         const atticEnvelopeSafe =
           !pathViolatesRoof(bestAttic.path) && !pathExceedsWallEnvelope(bestAttic.path)
         const atticHardViol = bestAttic.clashes.length + bestAttic.openingHits
@@ -5313,13 +5421,30 @@ function routeElectricalRunCore(
       }
     }
 
-    // 3b. Wall-Vertical -> Crawl Space / Unfinished Basement Euclidean -> Wall-Vertical (NEC 334.15(C) / 334.12(B)(4))
-    const endpointsNearFloorOrWall = start[1] < 1.9 && end[1] < 1.9
-    if (cavities.hasCrawlSpace && crawlAllowedForCable && endpointsNearFloorOrWall) {
-      const crawlY = cavities.crawlSpaceY ?? -0.18
-      const rawCrawl = buildCavityEuclideanPath(start, end, crawlY, walls, wallPlacement, bestHardViolations > 0)
-      if (rawCrawl) {
-        const crawlDetour = resolveDetours(rawCrawl, crawlY - 0.45, Math.min(-0.04, crawlY + 0.12), true)
+    // 3b. Wall-Vertical -> Crawl Space / Sub-Floor Stub-Up -> Mid-Room Appliance/Receptacle (NEC 334.15(C) / MEP-HANG-01)
+    const hasMidRoomFloorEndpoint =
+      (!isEndWallAnchor && end[1] < 1.2) || (!isStartWallAnchor && start[1] < 1.2)
+    const endpointsNearFloorOrWall = (start[1] < 1.9 && end[1] < 1.9) || hasMidRoomFloorEndpoint
+    const canTryFloorFeed =
+      (cavities.hasCrawlSpace && crawlAllowedForCable && endpointsNearFloorOrWall) ||
+      hasMidRoomFloorEndpoint
+    if (canTryFloorFeed) {
+      const baseCrawlY =
+        cavities.hasCrawlSpace && crawlAllowedForCable
+          ? (cavities.crawlSpaceY ?? -0.18)
+          : -0.18
+      const crawlElevs = hasMidRoomFloorEndpoint
+        ? [baseCrawlY, round3(baseCrawlY - 0.22), round3(baseCrawlY - 0.38)]
+        : [baseCrawlY]
+      for (const crawlY of crawlElevs) {
+        const rawCrawl = buildCavityEuclideanPath(start, end, crawlY, walls, wallPlacement, bestHardViolations > 0)
+        if (!rawCrawl) continue
+        const crawlDetour = resolveDetours(
+          rawCrawl,
+          crawlY - 0.45,
+          Math.min(-0.04, crawlY + 0.12),
+          isStartWallAnchor && isEndWallAnchor,
+        )
         const crawlEnvelopeSafe = !pathExceedsWallEnvelope(crawlDetour.path)
         const crawlHardViol = crawlDetour.clashes.length + crawlDetour.openingHits
         const resolvesClash = crawlEnvelopeSafe && crawlHardViol < bestHardViolations
@@ -5342,6 +5467,7 @@ function routeElectricalRunCore(
             : [
                 `NEC 334.15(C): ${formatWireGauge(wireGauge)} ${racewayType.toUpperCase()} permitted through bored floor joists or fastened across lower edges of joists in dry crawl space.`,
               ]
+          if (crawlHardViol === 0) break
         }
       }
     }

@@ -2205,6 +2205,64 @@ export function auditSceneElectrical(
         })
       }
     }
+    // 3g. NEC 300.4 / Doorway Clearance — horizontal branch conduits must not cut through doorway openings below door head height
+    if (path.length >= 2) {
+      const runLevelId = resolveNodeLevelId(nodes, run)
+      const levelDoors: Array<{ id: string; name: string; minX: number; maxX: number; minZ: number; maxZ: number; topY: number }> = []
+      for (const dn of Object.values(nodes)) {
+        if (dn.type !== 'door' || typeof dn.parentId !== 'string') continue
+        const wNode = nodes[dn.parentId]
+        if (!wNode || !Array.isArray(wNode.start) || !Array.isArray(wNode.end)) continue
+        if (runLevelId && resolveNodeLevelId(nodes, wNode) !== runLevelId) continue
+        const [x1, z1] = wNode.start as [number, number]
+        const [x2, z2] = wNode.end as [number, number]
+        const len = Math.hypot(x2 - x1, z2 - z1)
+        if (len < 0.1) continue
+        const ox = Array.isArray(dn.position) && typeof dn.position[0] === 'number' ? dn.position[0] : len / 2
+        const dw = typeof dn.width === 'number' && dn.width > 0 ? dn.width : 0.9
+        const dh = typeof dn.height === 'number' && dn.height > 0 ? dn.height : 2.032
+        const cx = x1 + ((x2 - x1) / len) * ox
+        const cz = z1 + ((z2 - z1) / len) * ox
+        const horizWall = Math.abs(x2 - x1) >= Math.abs(z2 - z1)
+        levelDoors.push({
+          id: dn.id,
+          name: typeof dn.name === 'string' && dn.name ? dn.name : dn.id,
+          minX: cx - (horizWall ? Math.max(0.1, dw / 2 - 0.05) : 0.12),
+          maxX: cx + (horizWall ? Math.max(0.1, dw / 2 - 0.05) : 0.12),
+          minZ: cz - (horizWall ? 0.12 : Math.max(0.1, dw / 2 - 0.05)),
+          maxZ: cz + (horizWall ? 0.12 : Math.max(0.1, dw / 2 - 0.05)),
+          topY: dh - 0.05,
+        })
+      }
+      if (levelDoors.length > 0) {
+        for (let i = 1; i < path.length; i++) {
+          const a = path[i - 1]!
+          const b = path[i]!
+          if (Math.hypot(b[0] - a[0], b[2] - a[2]) < 0.25) continue
+          const midY = (a[1] + b[1]) / 2
+          if (midY < 0.02 || midY >= 2.0) continue
+          const sMinX = Math.min(a[0], b[0])
+          const sMaxX = Math.max(a[0], b[0])
+          const sMinZ = Math.min(a[2], b[2])
+          const sMaxZ = Math.max(a[2], b[2])
+          const hitDoor = levelDoors.find(
+            (db) => sMaxX >= db.minX && sMinX <= db.maxX && sMaxZ >= db.minZ && sMinZ <= db.maxZ && midY < db.topY,
+          )
+          if (hitDoor) {
+            push({
+              severity: 'warning',
+              codeRef: 'NEC 300.4 / Doorway Clearance',
+              category: 'trade-clash',
+              title: `Conduit ${runName} crosses doorway opening (${hitDoor.name})`,
+              message: `Horizontal segment of ${runName} at y=${round2(midY)}m passes through doorway ${hitDoor.name} below door head height.`,
+              nodeIds: [run.id, hitDoor.id],
+              suggestedFix: 'Route branch circuit up source stud bay into the ceiling plane (>= 2.35m) above the door header and drop vertically into the target stud bay.',
+            })
+            break
+          }
+        }
+      }
+    }
   }
 
   const errorCount = findings.filter((f) => f.severity === 'error').length
