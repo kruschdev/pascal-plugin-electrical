@@ -373,7 +373,7 @@ export function toElectricalPascalBom(pricing: ElectricalPricingSummary): Pascal
 
   return {
     plugin: 'pascal-plugin-electrical',
-    pluginVersion: '0.4.0',
+    pluginVersion: '0.5.0',
     laborIncluded: true,
     lines,
   }
