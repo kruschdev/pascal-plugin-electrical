@@ -88,7 +88,7 @@ export const electricalHostPanel: EditorHostPanel = {
     'Author editable residential (120/240V 1Φ) and commercial (120/208V, 277/480V 3Φ) electrical systems with NEC Article 220 load calculations, Table 310.16 ampacity derating, Ch. 9 conduit fill, 314.16 box fill, 110.26 working clearance envelopes, and automatic conduit routing that yields around plumbing, HVAC, and structural obstacles.',
   category: 'MEP & Engineering',
   creator: {
-    name: 'Kevin Ruschman (@kruschdev)',
+    name: '@kruschdev',
     url: 'https://github.com/kruschdev',
   },
   pluginUrl: 'https://github.com/kruschdev/pascal-plugin-electrical',

@@ -134,4 +134,4 @@ PASCAL_EDITOR_URL=http://127.0.0.1:3099/project/<id> bun run render:walkthrough 
 
 ## License
 
-MIT. Created by Kevin Ruschman ([@kruschdev](https://github.com/kruschdev)).
+MIT. Created by [@kruschdev](https://github.com/kruschdev).
