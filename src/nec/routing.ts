@@ -1267,6 +1267,24 @@ export function extractRoutingCavities(
   const assemblyNode =
     all.find((n) => n.type === 'structural:assembly' && belongsToLevel(nodes, n, activeLevelId)) ??
     all.find((n) => n.type === 'structural:assembly')
+  const hasLowerWalledLevel = all.some(
+    (n) =>
+      n.type === 'level' &&
+      n.id !== activeLevelId &&
+      sameBuildingLevel(n.id) &&
+      levelElevationOrder(n) < activeLevelOrder &&
+      wallLevelIds.has(n.id),
+  )
+  const asmFoundationSystem = typeof assemblyNode?.foundationSystem === 'string' ? assemblyNode.foundationSystem : 'auto'
+  if (
+    !hasLowerWalledLevel &&
+    (asmFoundationSystem === 'stem-wall-crawlspace' ||
+      asmFoundationSystem === 'basement' ||
+      asmFoundationSystem === 'pier-and-beam')
+  ) {
+    hasCrawlSpace = true
+    addSource('structural-assembly-foundation')
+  }
   const roofPitchRise =
     assemblyNode &&
     typeof assemblyNode.roofPitchRise === 'number' &&

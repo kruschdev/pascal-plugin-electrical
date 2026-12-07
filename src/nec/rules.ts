@@ -473,3 +473,73 @@ export const NEC_RULE_THRESHOLDS = Object.freeze({
     forbiddenInWetCrawlspace: RULE_334_12_NMB_POLICY.params.forbiddenInWetCrawlspace === true,
   }),
 })
+
+export interface ConcreteEncasedElectrodeSpec {
+  readonly required: boolean
+  readonly codeRef: string
+  readonly foundationSystem: string
+  readonly conductorSpec: string
+  readonly rebarSpec: string
+  readonly note: string
+}
+
+/**
+ * NEC 250.52(A)(3) & 250.50 Concrete-Encased Electrode (Ufer Ground) requirement check.
+ * When a concrete footing/foundation is present, a 20 ft minimum #4 rebar or #4 AWG bare copper
+ * concrete-encased electrode encased in >= 2" of concrete near the bottom of the footing is mandatory.
+ */
+export function resolveConcreteEncasedElectrodeSpec(
+  nodes: Readonly<
+    Record<
+      string,
+      {
+        type?: string
+        visible?: boolean
+        parentId?: string | null
+        elevation?: number
+        level?: number
+        foundationSystem?: unknown
+        floorSystem?: unknown
+      }
+    >
+  >,
+): ConcreteEncasedElectrodeSpec {
+  const assemblies = Object.values(nodes).filter((n) => n && n.type === 'structural:assembly' && n.visible !== false)
+  if (assemblies.length === 0) {
+    return {
+      required: false,
+      codeRef: 'NEC 250.52(A)(3) / 250.52(A)(5)',
+      foundationSystem: 'none',
+      conductorSpec: '#6 AWG Bare Copper GEC to driven ground rods (NEC 250.66(A))',
+      rebarSpec: 'None (no structural concrete foundation assembly present)',
+      note: 'No structural foundation assembly present; default to driven 5/8" x 8\' copper-clad ground rods per NEC 250.52(A)(5).',
+    }
+  }
+  const elevOf = (a: (typeof assemblies)[number]): number => {
+    const lvl = typeof a.parentId === 'string' ? nodes[a.parentId] : undefined
+    if (lvl && typeof lvl.elevation === 'number' && Number.isFinite(lvl.elevation)) return lvl.elevation
+    if (lvl && typeof lvl.level === 'number' && Number.isFinite(lvl.level)) return lvl.level
+    return 0
+  }
+  const asm = assemblies.sort((a, b) => elevOf(a) - elevOf(b))[0]!
+  const rawSys = typeof asm.foundationSystem === 'string' && asm.foundationSystem !== 'auto'
+    ? asm.foundationSystem
+    : asm.floorSystem === 'slab-on-grade'
+      ? 'monolithic-slab'
+      : 'stem-wall-crawlspace'
+  const concreteFoundation =
+    rawSys === 'monolithic-slab' ||
+    rawSys === 'stem-wall-crawlspace' ||
+    rawSys === 'basement' ||
+    rawSys === 'deep-caisson'
+  return {
+    required: concreteFoundation,
+    codeRef: 'NEC 250.52(A)(3) / 250.50',
+    foundationSystem: rawSys,
+    conductorSpec: '#4 AWG Bare Copper GEC (max required per NEC 250.66(B))',
+    rebarSpec: '>= 20 ft continuous #4 (1/2") steel rebar encased in >= 2" concrete near bottom of footing',
+    note: concreteFoundation
+      ? `Concrete foundation (${rawSys}) present: bond Ufer concrete-encased electrode per NEC 250.52(A)(3) to service grounding electrode system.`
+      : `Non-continuous foundation (${rawSys}): use driven 5/8" x 8' copper-clad ground rods per NEC 250.52(A)(5).`,
+  }
+}
