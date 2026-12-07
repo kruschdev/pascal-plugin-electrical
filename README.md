@@ -6,11 +6,11 @@
 [![Pascal Plugin API v1](https://img.shields.io/badge/Pascal_Plugin_API-v1-38bdf8.svg)](https://github.com/pascalorg/editor)
 [![Kernel](https://img.shields.io/badge/Kernel-%40kruschdev%2Fpascal--mep--kernel-a78bfa.svg)](https://github.com/kruschdev/pascal-mep-kernel)
 [![3D CAD Models](https://img.shields.io/badge/MIT_3D_CAD_Models-50_.glb-10b981.svg)](./docs/CAD-CATALOG.md)
-[![NEC Tests](https://img.shields.io/badge/Tests-161%2F161_Passing-22c55e.svg)](./src/__tests__)
+[![NEC Tests](https://img.shields.io/badge/Tests-173%2F173_Passing-22c55e.svg)](./src/__tests__)
 
 An open-source, MIT-licensed **Residential and Commercial NEC Electrical** plugin for [Pascal Editor](https://github.com/pascalorg/editor), now available live as an opt-in plugin on [editor.pascal.app](https://editor.pascal.app).
 
-I built this as a standalone external plugin implementing Pascal's full Plugin API v1 contract (`E-014`, `E-016`, `E-017`) on top of [`@kruschdev/pascal-mep-kernel`](https://github.com/kruschdev/pascal-mep-kernel) so it installs cleanly alongside any Pascal host (including `editor.pascal.app` via pinned GitHub commit SHA) without requiring upstream core merges. Verified with `161 / 161` unit tests (`7,805` assertions), `5 / 5` entry boundary gates, and audited across `246` real public Pascal buildings (`0` crashes, `0/0/0/0` errors on two-story Aymeric House with `0` glass cuts and `0` courtyard crossings).
+I built this as a standalone external plugin implementing Pascal's full Plugin API v1 contract (`E-014`, `E-016`, `E-017`) on top of [`@kruschdev/pascal-mep-kernel`](https://github.com/kruschdev/pascal-mep-kernel) so it installs cleanly alongside any Pascal host (including `editor.pascal.app` via pinned GitHub commit SHA) without requiring upstream core merges. Verified with `173 / 173` unit tests (`12,192` assertions), `5 / 5` entry boundary gates, and audited across `246` real public Pascal buildings (`0` crashes, `0/0/0/0` errors on two-story Aymeric House with `0` glass cuts and `0` courtyard crossings). Includes canonical ground-level `structural:assembly.foundationSystem` crawlspace/slab/basement cavity awareness and `NEC 250.52(A)(3)` concrete-encased Ufer grounding electrode specification (`resolveConcreteEncasedElectrodeSpec`).
 
 ## 4-Trade Coordinated Cutaway (Shared `@kruschdev/pascal-mep-kernel`)
 
