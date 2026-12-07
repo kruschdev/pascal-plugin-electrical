@@ -24,6 +24,7 @@ import {
   evaluatePlacementCandidate,
   extractCanonicalWallOpenings,
   extractNodeYawRad,
+  extractVaultedCeilingVolumes,
   pointInPolygon2D,
 } from '@kruschdev/pascal-mep-kernel'
 import {
@@ -63,6 +64,7 @@ import { findNextFreePanelCircuit } from './panel-schedule'
 import {
   type Aabb3,
   belongsToLevel,
+  projectCeilingYForVaultedRoom,
   extractRoutingCavities,
   extractRoutingWalls,
   extractTradeObstacles,
@@ -799,6 +801,14 @@ export function planNecAutoPopulate(
   const minCeilingFixtureY = NEC_RULE_THRESHOLDS.closetLuminaireMinYM
   const ceilingLightY = round3(Math.max(minCeilingFixtureY, levelHeight - 0.04))
   const ceilingSmokeY = round3(Math.max(minCeilingFixtureY, levelHeight - 0.03))
+  const vaultedCeilings = extractVaultedCeilingVolumes(
+    nodes as Parameters<typeof extractVaultedCeilingVolumes>[0],
+    levelId ?? null,
+  )
+  const ceilingLightYAt = (x: number, z: number): number =>
+    projectCeilingYForVaultedRoom(x, z, ceilingLightY, vaultedCeilings, 0.04, minCeilingFixtureY)
+  const ceilingSmokeYAt = (x: number, z: number): number =>
+    projectCeilingYForVaultedRoom(x, z, ceilingSmokeY, vaultedCeilings, 0.03, minCeilingFixtureY)
   const preferredChaseY = options.preferredChaseY ?? 2.55
   const effectiveChaseY = round3(Math.min(preferredChaseY, levelHeight - 0.06))
 
@@ -2896,7 +2906,9 @@ export function planNecAutoPopulate(
     const label =
       rawDemand.label || (typeof mepNode.name === 'string' && mepNode.name ? mepNode.name : mepNode.id)
     const isHvacEquip = mepNode.type === 'hvac:equipment' || mepNode.type === 'hvac-equipment'
+    const mepRawX = Number(mepNode.position[0]) || 0
     const mepRawY = Number(mepNode.position[1]) || 0
+    const mepRawZ = Number(mepNode.position[2]) || 0
     const isCeilingHardwiredExhaust =
       isHvacEquip &&
       (eqKind === 'bath-exhaust-fan' ||
@@ -2930,16 +2942,24 @@ export function planNecAutoPopulate(
     }
     const radialOffsetM = radialOffsetForDir(Math.sin(mepRot), Math.cos(mepRot))
     const lateralOffsetM = mepNode.type === 'plumbing:fixture' ? 0.36 : 0
+    const baseExhaustY = Math.min(
+      levelHeight - 0.03,
+      Math.max(NEC_RULE_THRESHOLDS.closetLuminaireMinYM, mepRawY >= 2.2 ? mepRawY : ceilingLightY),
+    )
     const targetY = isCeilingHardwiredExhaust
-      ? round3(
-          Math.min(
-            levelHeight - 0.03,
-            Math.max(NEC_RULE_THRESHOLDS.closetLuminaireMinYM, mepRawY >= 2.2 ? mepRawY : ceilingLightY),
-          ),
+      ? projectCeilingYForVaultedRoom(
+          mepRawX,
+          mepRawZ,
+          baseExhaustY,
+          vaultedCeilings,
+          0.04,
+          NEC_RULE_THRESHOLDS.closetLuminaireMinYM,
         )
       : isOutdoorCondenser && mepRawY < -0.1
         ? round3(mepRawY + 0.9)
-        : Math.max(0.38, Math.min(1.5, mepRawY || 0.9))
+        : isHvacEquip && mepRawY >= levelHeight - 0.15
+          ? round3(mepRawY + 0.15)
+          : Math.max(0.38, Math.min(1.5, mepRawY || 0.9))
 
     const rawPoles =
       typeof rawDemand.poles === 'number'
@@ -3806,7 +3826,8 @@ export function planNecAutoPopulate(
         resolvedStyle = resolvedStyle || 'flush-drum'
         resolvedLoadVa = Math.max(15, Math.round(resolvedLoadVa || 45))
 
-        const lumY = round3(Math.min(ceilingLightY, Math.max(1.6, fy || ceilingLightY)))
+        const localCeilingLightY = ceilingLightYAt(fx, fz)
+        const lumY = round3(Math.min(localCeilingLightY, Math.max(1.6, fy || localCeilingLightY)))
         const isWallSconce =
           resolvedStyle === 'wall-sconce' ||
           resolvedStyle === 'exterior-sconce' ||
@@ -3857,9 +3878,10 @@ export function planNecAutoPopulate(
 
       if (role === 'ceiling-projector-outlet') {
         const projBreakerAmps = occupancy === 'commercial' || inOutdoorZone ? 20 : 15
+        const localProjY = ceilingLightYAt(fx, fz)
         addPlanned({
           name: `${roomLabel} Ceiling Projector Outlet`,
-          position: [round3(fx), round3(Math.min(ceilingLightY, Math.max(2.1, fy || ceilingLightY))), round3(fz)],
+          position: [round3(fx), round3(Math.min(localProjY, Math.max(2.1, fy || localProjY))), round3(fz)],
           rotation: fRot,
           deviceKind: inOutdoorZone ? 'weatherproof-gfci' : 'duplex',
           circuitGroup: inOutdoorZone ? 'Outdoor GFCI' : 'Living & Media',
@@ -4651,7 +4673,7 @@ export function planNecAutoPopulate(
 
         addPlanned({
           name: fixtureTitle,
-          position: [lumX, ceilingLightY, lumZ],
+          position: [lumX, ceilingLightYAt(lumX, lumZ), lumZ],
           rotation: 0,
           deviceKind: 'luminaire',
           circuitGroup: lightingGroup,
@@ -4924,7 +4946,7 @@ export function planNecAutoPopulate(
       }
       addPlanned({
         name: `${label} Overhead Light`,
-        position: [stairLumX, ceilingLightY, stairLumZ],
+        position: [stairLumX, ceilingLightYAt(stairLumX, stairLumZ), stairLumZ],
         rotation: stRot,
         deviceKind: 'luminaire',
         circuitGroup: 'Stairway & Hall Lighting',
@@ -5009,7 +5031,7 @@ export function planNecAutoPopulate(
         const px = round3(z.centroid[0] + ox)
         const pz = round3(z.centroid[1] + oz)
         if (!pointInPolygon2D(px, pz, z.polygon)) continue
-        const pos: Vec3 = [px, ceilingSmokeY, pz]
+        const pos: Vec3 = [px, ceilingSmokeYAt(px, pz), pz]
         if (!isNearExisting(pos, 0, 0.45) && !smokeBlocked(px, pz)) return pos
       }
       // Fine interior polygon grid scan for narrow hallways / rooms where ceiling ducts occupy the center
@@ -5023,7 +5045,7 @@ export function planNecAutoPopulate(
         for (let iz = 0; iz <= steps; iz++) {
           const pz = round3(z.minZ + 0.14 + (spanZ * iz) / steps)
           if (!pointInPolygon2D(px, pz, z.polygon)) continue
-          const pos: Vec3 = [px, ceilingSmokeY, pz]
+          const pos: Vec3 = [px, ceilingSmokeYAt(px, pz), pz]
           if (isNearExisting(pos, 0, 0.45) || smokeBlocked(px, pz)) continue
           const d = Math.hypot(px - z.centroid[0], pz - z.centroid[1])
           if (d < bestDist) {
@@ -5033,7 +5055,9 @@ export function planNecAutoPopulate(
         }
       }
       if (bestSmoke) return bestSmoke
-      return [round3(z.centroid[0] + 0.55), ceilingSmokeY, round3(z.centroid[1])]
+      const fallbackSmokeX = round3(z.centroid[0] + 0.55)
+      const fallbackSmokeZ = round3(z.centroid[1])
+      return [fallbackSmokeX, ceilingSmokeYAt(fallbackSmokeX, fallbackSmokeZ), fallbackSmokeZ]
     }
 
     const existingSmokeAlarms = existingDevices.filter((d) => d.deviceKind === 'smoke-co')

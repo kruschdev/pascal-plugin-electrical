@@ -46,16 +46,21 @@ import {
   extractCanonicalWalls,
   extractColumnPrism,
   extractEquipmentPrisms,
+  extractVaultedCeilingVolumes,
+  evalVaultedCeilingY,
   fromTupleAabb3,
   getHvacEquipmentAabb,
   getHvacPlenumAabb,
   getPlumbingEquipmentAabb,
   getPlumbingFixtureAabb,
   isGroundOrLowestWalledLevel as kernelIsGroundOrLowestWalledLevel,
+  isPointInVaultedCeilingVolume,
   isVec3,
   levelSortOrder,
   parseNominalInches,
+  pathClearOfVaultedCeilings,
   polylineLengthM as kernelPolylineLengthM,
+  type VaultedCeilingVolumeSpec,
   resolveLevelHeightM as kernelResolveLevelHeightM,
   resolveMepRunExtents,
   resolveNodeLevelId as kernelResolveNodeLevelId,
@@ -197,6 +202,8 @@ export type RoutingCavityContext = {
   readonly levelHeight?: number
   /** Explicit `roof-segment` planes applicable to this level (same-level or unwalled upper roof level). */
   readonly explicitRoofSegs?: readonly ExplicitRoofSegment[]
+  /** Vaulted ceiling interior volumes excluded from horizontal attic pulls and used for soffit projection. */
+  readonly vaultedCeilings?: readonly VaultedCeilingVolumeSpec[]
 }
 
 export type ExplicitRoofSegment = {
@@ -1381,6 +1388,7 @@ export function extractRoutingCavities(
   }
 
   const explicitRoofSegs = extractExplicitRoofSegments(nodes, activeLevelId, levelHeight)
+  const vaultedCeilings = extractVaultedCeilingVolumes(asKernelNodes(nodes), activeLevelId)
 
   return {
     hasAttic,
@@ -1392,7 +1400,34 @@ export function extractRoutingCavities(
     roofPitchRise,
     levelHeight,
     ...(explicitRoofSegs.length > 0 ? { explicitRoofSegs } : {}),
+    ...(vaultedCeilings.length > 0 ? { vaultedCeilings } : {}),
   }
+}
+
+/**
+ * Projects a flat ceiling mount elevation (`flatCeilingY`) onto the sloped interior
+ * vaulted soffit when `(x, z)` lies inside a vaulted ceiling volume, applying `soffitDropM`
+ * (e.g. `0.04` for luminaires/fans, `0.03` for smoke/CO alarms).
+ */
+export function projectCeilingYForVaultedRoom(
+  x: number,
+  z: number,
+  flatCeilingY: number,
+  vaultedCeilings: readonly VaultedCeilingVolumeSpec[] | undefined,
+  soffitDropM = 0.04,
+  minFixtureY = 1.6,
+): number {
+  if (!vaultedCeilings || vaultedCeilings.length === 0) return flatCeilingY
+  let bestSoffitY = Infinity
+  for (const v of vaultedCeilings) {
+    const soffitY = evalVaultedCeilingY(v, x, z)
+    if (typeof soffitY === 'number' && Number.isFinite(soffitY) && soffitY < bestSoffitY) {
+      bestSoffitY = soffitY
+    }
+  }
+  return Number.isFinite(bestSoffitY)
+    ? round3(Math.max(minFixtureY, bestSoffitY - soffitDropM))
+    : flatCeilingY
 }
 
 // ─── Polyline Geometry & Bend Math ──────────────────────────────────────────
@@ -2794,6 +2829,7 @@ function buildCavityEuclideanPath(
   allowSameWall = false,
   roofEnv: PitchedRoofEnvelope | null = null,
   roofMarginM = 0.08,
+  vaultedCeilings?: readonly VaultedCeilingVolumeSpec[],
 ): Vec3[] | null {
   if (walls.length === 0) return null
   const sProj = projectPointToWalls(start[0], start[2], walls)
@@ -2829,12 +2865,23 @@ function buildCavityEuclideanPath(
   const endPt: Vec3 = endPier ? [endPier.pierX, endPier.jogY, endPier.pierZ] : rawEndPt
   const wrapPier = (pts: Vec3[] | null): Vec3[] | null => {
     if (!pts) return null
-    if (!startPier && !endPier) return pts
-    const out: Vec3[] = []
-    if (startPier) out.push(rawStartPt, [rawStartPt[0], startPier.jogY, rawStartPt[2]])
-    out.push(...pts)
-    if (endPier) out.push([rawEndPt[0], endPier.jogY, rawEndPt[2]], rawEndPt)
-    return simplifyOrthogonalPath(out)
+    let res = pts
+    if (startPier || endPier) {
+      const out: Vec3[] = []
+      if (startPier) out.push(rawStartPt, [rawStartPt[0], startPier.jogY, rawStartPt[2]])
+      out.push(...pts)
+      if (endPier) out.push([rawEndPt[0], endPier.jogY, rawEndPt[2]], rawEndPt)
+      res = simplifyOrthogonalPath(out)
+    }
+    if (
+      cavityY > 0 &&
+      vaultedCeilings &&
+      vaultedCeilings.length > 0 &&
+      !pathClearOfVaultedCeilings(res, vaultedCeilings, 0.015)
+    ) {
+      return null
+    }
+    return res
   }
 
   // VIS-05 + R2-ELC-01: Under a pitched gable or explicit `roof-segment` roof, NEVER climb above
@@ -3957,11 +4004,25 @@ export function routeElectricalViaLegalCavity(
       ? params.roofClearanceM
       : 0.08
 
+  const vaultedCeilings =
+    cavities?.vaultedCeilings ??
+    (nodes ? extractVaultedCeilingVolumes(asKernelNodes(nodes), levelId ?? null) : undefined)
+  const vaultKey =
+    vaultedCeilings && vaultedCeilings.length > 0
+      ? vaultedCeilings
+          .map(
+            (v) =>
+              `${v.ceilingId}:${v.spanAxis}:${round3(v.spanMin)}:${round3(v.spanMax)}:${round3(v.runMin)}:${round3(v.runMax)}:${round3(v.interiorSpringlineM)}:${round3(v.peakHeightM)}:${round3(v.collarTieTopY)}:${polygonSignature([v.polygon])}`,
+          )
+          .join(',')
+      : ''
+
   const optsKey = [
     round3(conduitRadiusM),
     round3(roofClearanceM),
     includeSubFloorLayer ? `sf:${subFloorElevationM}` : 'nsf',
     atticElevationM !== undefined ? `at:${atticElevationM}` : 'nat',
+    vaultKey,
     polygonSignature(interiorPolygons),
     polygonSignature(outdoorPolygons),
   ].join('|')
@@ -4026,6 +4087,7 @@ export function routeElectricalViaLegalCavity(
           includeSubFloorLayer,
           subFloorElevationM,
           ...(atticElevationM !== undefined ? { atticElevationM } : {}),
+          ...(vaultedCeilings && vaultedCeilings.length > 0 ? { vaultedCeilings } : {}),
           ...(interiorPolygons && interiorPolygons.length > 0 ? { interiorPolygons } : {}),
           ...(outdoorPolygons && outdoorPolygons.length > 0 ? { outdoorPolygons } : {}),
         })
@@ -4061,6 +4123,7 @@ export function routeElectricalViaLegalCavity(
         includeSubFloorLayer,
         subFloorElevationM,
         ...(atticElevationM !== undefined ? { atticElevationM } : {}),
+        ...(vaultedCeilings && vaultedCeilings.length > 0 ? { vaultedCeilings } : {}),
         ...(interiorPolygons && interiorPolygons.length > 0 ? { interiorPolygons } : {}),
         ...(outdoorPolygons && outdoorPolygons.length > 0 ? { outdoorPolygons } : {}),
       })
@@ -5162,6 +5225,7 @@ function routeElectricalRunCore(
         bestHardViolations > 0,
         activeRoofEnv,
         roofMarginM,
+        cavities.vaultedCeilings,
       )
       if (rawAttic) {
         const rawAtticClashes = detectRunTradeClashes(rawAttic, obstacles, clearanceM, conduitRadiusM)

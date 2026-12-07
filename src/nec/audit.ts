@@ -19,10 +19,15 @@
  */
 
 import {
+  ELECTRICAL_FRAMING_CLASH_POLICY,
+  type FramingMemberObstacle,
+  type FramingRunSpec,
+  auditRunFramingClashes,
   createOrientedPrismY,
   evaluatePlacementCandidate,
   fromTupleAabb3,
   orientedPrismIntersectsAabb3,
+  parseNominalInches,
   pointInPolygon2D,
 } from '@kruschdev/pascal-mep-kernel'
 import type { SceneNodeLike } from './load-calc'
@@ -912,12 +917,57 @@ function extractStairFootprintBox(stair: SceneNodeLike): Aabb3 | null {
   }
 }
 
+export interface AuditSceneElectricalOptions {
+  readonly framingObstacles?: ReadonlyArray<FramingMemberObstacle>
+}
+
+const CONDUIT_TRADE_SIZE_OD_M: Readonly<Record<string, number>> = {
+  '3/8': 0.017,
+  '1/2': 0.0213,
+  '3/4': 0.0267,
+  '1': 0.0334,
+  '1-1/4': 0.0422,
+  '1-1/2': 0.0483,
+  '2': 0.0603,
+  '2-1/2': 0.073,
+  '3': 0.0889,
+  '3-1/2': 0.1016,
+  '4': 0.1143,
+}
+
+function resolveConduitOuterDiameterM(run: SceneNodeLike): number {
+  const raw = (run as Record<string, unknown>).conduitTradeSize
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw > 0.3 ? raw * 0.0254 : raw
+  }
+  if (typeof raw === 'string') {
+    const cleaned = raw
+      .trim()
+      .replace(/\s*(?:emt|imc|rmc|pvc|fmc|lfmc|ent)\b/gi, '')
+      .replace(/"|\s*(?:in\.?|inches)$/i, '')
+      .trim()
+      .replace(/\s+/g, '-')
+    if (Object.hasOwn(CONDUIT_TRADE_SIZE_OD_M, cleaned)) {
+      return CONDUIT_TRADE_SIZE_OD_M[cleaned]!
+    }
+    const parsedIn = parseNominalInches(raw)
+    if (parsedIn !== null && parsedIn > 0) {
+      return parsedIn * 0.0254 + 0.006
+    }
+  }
+  return 0.025
+}
+
 const auditSceneCache = new WeakMap<object, NecSceneAuditReport>()
 
 export function auditSceneElectrical(
   nodes: Readonly<Record<string, SceneNodeLike>>,
+  options?: AuditSceneElectricalOptions,
 ): NecSceneAuditReport {
-  const cached = auditSceneCache.get(nodes as object)
+  const hasFramingObstacles = Boolean(
+    options?.framingObstacles && options.framingObstacles.length > 0,
+  )
+  const cached = !hasFramingObstacles ? auditSceneCache.get(nodes as object) : undefined
   if (cached) return cached
 
   const all = Object.values(nodes)
@@ -2295,6 +2345,66 @@ export function auditSceneElectrical(
     }
   }
 
+  if (options?.framingObstacles && options.framingObstacles.length > 0 && runs.length > 0) {
+    const framingRuns: FramingRunSpec[] = []
+    for (const run of runs) {
+      const rawPath = (run as Record<string, unknown>).path
+      if (!Array.isArray(rawPath) || rawPath.length < 2) continue
+      const pts: Array<[number, number, number]> = []
+      for (const p of rawPath) {
+        if (
+          Array.isArray(p) &&
+          p.length >= 3 &&
+          typeof p[0] === 'number' &&
+          typeof p[1] === 'number' &&
+          typeof p[2] === 'number' &&
+          Number.isFinite(p[0]) &&
+          Number.isFinite(p[1]) &&
+          Number.isFinite(p[2])
+        ) {
+          pts.push([p[0], p[1], p[2]])
+        }
+      }
+      if (pts.length < 2) continue
+      const odM = resolveConduitOuterDiameterM(run)
+      framingRuns.push({
+        id: run.id,
+        name: typeof run.name === 'string' ? run.name : run.id,
+        trade: 'electrical',
+        levelId: resolveNodeLevelId(
+          nodes as Parameters<typeof resolveNodeLevelId>[0],
+          run as Parameters<typeof resolveNodeLevelId>[1],
+        ),
+        nodeId: run.id,
+        path: pts,
+        outerWidthM: odM,
+        outerHeightM: odM,
+        isRound: true,
+      })
+    }
+
+    if (framingRuns.length > 0) {
+      const clashes = auditRunFramingClashes(
+        framingRuns,
+        options.framingObstacles,
+        ELECTRICAL_FRAMING_CLASH_POLICY,
+        nodes as Parameters<typeof auditRunFramingClashes>[3],
+      )
+      for (const clash of clashes) {
+        push({
+          severity: 'error',
+          codeRef: clash.codeRef,
+          category: 'trade-clash',
+          title: `Framing clash: ${clash.runId} intersects ${clash.framingMemberKind} (${clash.framingMemberLabel})`,
+          message: clash.detail,
+          nodeIds: [clash.runId, clash.framingMemberId],
+          suggestedFix:
+            'Reroute conduit/cable around uncuttable structural framing (beams, headers, trusses, rafters) or bore within NEC 300.4 permitted stud/joist zones.',
+        })
+      }
+    }
+  }
+
   const errorCount = findings.filter((f) => f.severity === 'error').length
   const warningCount = findings.filter((f) => f.severity === 'warning').length
   const infoCount = findings.filter((f) => f.severity === 'info').length
@@ -2310,6 +2420,8 @@ export function auditSceneElectrical(
     transformerCount: transformers.length,
     findings,
   }
-  auditSceneCache.set(nodes as object, report)
+  if (!hasFramingObstacles) {
+    auditSceneCache.set(nodes as object, report)
+  }
   return report
 }
