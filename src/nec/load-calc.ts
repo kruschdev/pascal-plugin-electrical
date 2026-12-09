@@ -271,7 +271,9 @@ export function calculateResidentialLoad(input: ResidentialLoadInput): Residenti
       }
 
       if (cat === 'hvac-heating') heatingTotalVa += demanded
-      if (cat === 'hvac-cooling' || cat === 'heat-pump') coolingTotalVa += demanded
+      // NEC 220.60: A heat pump runs coincident with auxiliary resistance strip heat (cannot omit compressor
+      // against electric heat); only dedicated cooling ('hvac-cooling') is non-coincident with space heating.
+      if (cat === 'hvac-cooling') coolingTotalVa += demanded
       // NEC 220.50 / 430.24: +25% of largest motor nameplate rating
       const motorNameplate = watts
       if ((app.isMotor || cat === 'heat-pump') && motorNameplate > largestMotorVa) {

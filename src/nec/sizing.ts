@@ -61,6 +61,8 @@ export type AmpacityResult = {
   compliant: boolean
   breakerCompliant: boolean
   recommendedGauge: WireGauge
+  recommendedGaugeChecked: WireGauge | null
+  requiresParallelConductors: boolean
   notes: string[]
 }
 
@@ -121,10 +123,17 @@ export function calculateDeratedAmpacity(input: AmpacityInput): AmpacityResult {
   const compliant = finalAllowable > 0 && finalAllowable >= requiredAmpacity
   const breakerCompliant =
     input.breakerAmps === undefined || (maxBreaker > 0 && input.breakerAmps <= maxBreaker)
-  const recommendedGauge = recommendWireGauge({
+  const recommendedGaugeChecked = recommendWireGaugeChecked({
     ...input,
     loadAmps,
   })
+  const requiresParallelConductors = recommendedGaugeChecked === null
+  const recommendedGauge = recommendedGaugeChecked ?? '750kcmil'
+  if (requiresParallelConductors) {
+    notes.push(
+      'NEC 310.10(G): No single conductor up to 750kcmil satisfies load/derating/OCPD constraints; parallel conductors are required.',
+    )
+  }
 
   return {
     baseAmpacity90OrRated: baseAmpacity,
@@ -140,6 +149,8 @@ export function calculateDeratedAmpacity(input: AmpacityInput): AmpacityResult {
     compliant,
     breakerCompliant,
     recommendedGauge,
+    recommendedGaugeChecked,
+    requiresParallelConductors,
     notes,
   }
 }
@@ -165,9 +176,14 @@ function maxOcpdForAllowable(
   return allowable <= 800 ? nextStandardOcpd(allowable) : nextStandardOcpdFloor(allowable)
 }
 
-export function recommendWireGauge(
+/**
+ * Sound NEC 310.16 / 240.4 / 334.80 conductor selector returning `null` when no single
+ * conductor up to `750kcmil` satisfies load, ambient/bundling derating, and OCPD limits
+ * (matching `PascalCode.NEC.recommendWireGaugeChecked`).
+ */
+export function recommendWireGaugeChecked(
   input: Omit<AmpacityInput, 'wireGauge'>,
-): WireGauge {
+): WireGauge | null {
   const material = input.material ?? 'cu'
   const racewayType = input.racewayType ?? 'emt'
   const insulationRating: InsulationRating = input.insulationRating ?? '90C'
@@ -193,7 +209,13 @@ export function recommendWireGauge(
     }
     return gauge
   }
-  return '750kcmil'
+  return null
+}
+
+export function recommendWireGauge(
+  input: Omit<AmpacityInput, 'wireGauge'>,
+): WireGauge {
+  return recommendWireGaugeChecked(input) ?? '750kcmil'
 }
 
 // ─── Conduit Fill (NEC Chapter 9 Tables 1, 4, 5) ────────────────────────────
