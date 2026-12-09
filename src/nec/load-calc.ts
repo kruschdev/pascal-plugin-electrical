@@ -270,9 +270,10 @@ export function calculateResidentialLoad(input: ResidentialLoadInput): Residenti
         note = `NEC 220.53: 75% demand factor (${fixedApplianceCount} fixed-in-place appliances)`
       }
 
+      // NEC 220.60: A reversible heat pump runs in winter coincident with supplemental electric
+      // heat ('hvac-heating') AND in summer coincident with standalone cooling ('hvac-cooling').
+      // Peak seasonal HVAC demand is heatPump + max(heating, cooling), so only min(heating, cooling) is omitted.
       if (cat === 'hvac-heating') heatingTotalVa += demanded
-      // NEC 220.60: A heat pump runs coincident with auxiliary resistance strip heat (cannot omit compressor
-      // against electric heat); only dedicated cooling ('hvac-cooling') is non-coincident with space heating.
       if (cat === 'hvac-cooling') coolingTotalVa += demanded
       // NEC 220.50 / 430.24: +25% of largest motor nameplate rating
       const motorNameplate = watts
